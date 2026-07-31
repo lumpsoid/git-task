@@ -31,7 +31,9 @@ dependencies.
 
 ```sh
 git task init                     # configure sync + register the merge driver
-git task add "title" -b body -t tag
+git task add "title" -t tag       # no -b: composes the body in your editor
+git task add "title" -b body      # or pass it inline
+git task add "title" --no-edit    # or skip the body entirely
 git task list                     # open + doing; -a all, --deleted tombstones
 git task show <id>                # ids may be abbreviated, like git
 git task start|done|reopen <id>
@@ -45,6 +47,25 @@ git task sync                     # fetch, merge, push
 
 Use `git task -h` for help — **not** `git task --help`, which git redirects to
 a nonexistent man page. That is git's dispatch behaviour, not a bug here.
+
+### The editor
+
+`git task add` with no `-b` opens an editor to compose the body, and
+`git task edit <id> --body` with no value opens it prefilled with the current
+text. Lines starting with `#` are stripped; saving an empty file leaves the body
+blank. A non-zero exit from the editor aborts without writing anything.
+
+Which editor is not a setting of its own — it comes from `git var GIT_EDITOR`,
+the same resolution `git commit` uses:
+
+```
+GIT_EDITOR  ->  core.editor  ->  VISUAL  ->  EDITOR  ->  vi
+```
+
+The editor is **only** opened when stdin and stdout are both a terminal, and
+never under `--json`. Scripts, hooks, CI and agents therefore get an empty body
+instead of a process blocked on `vi`. Pass `-b` to set a body non-interactively,
+or `--no-edit` to be explicit about wanting none.
 
 ### Scripting
 

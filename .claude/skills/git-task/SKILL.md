@@ -35,6 +35,7 @@ git task list --deleted       # tombstoned tasks
 git task show <id>            # full detail incl. body
 
 git task add "title" -b "body" -t tag -t tag2
+git task add "title" --no-edit          # explicit: no body
 git task start <id>           # -> doing
 git task done <id>            # -> done
 git task reopen <id>          # -> open
@@ -103,6 +104,12 @@ compare-and-swap on the ref. Writing raw blobs corrupts the merge model.
 
 - **`git task --help` fails** with "No manual entry" — git redirects `--help` to
   `man`. Use `git task -h`.
+- **Always pass `-b` when you want a body.** For a human at a terminal,
+  `git task add` with no `-b` opens an editor. That never happens to you — the
+  editor is suppressed unless stdin and stdout are both a tty, and always under
+  `--json` — so a body you do not pass is simply empty, not prompted for. Same
+  for `git task edit <id> --body`, which errors if given no value
+  non-interactively rather than hanging.
 - **`git push` does not push tasks.** Only `git task sync` does. Never tell the
   user their tasks are pushed because a normal push succeeded.
 - **A fresh clone has no tasks** until `git task init` runs (it adds the fetch

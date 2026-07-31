@@ -25,7 +25,7 @@ import sys
 import uuid
 from datetime import datetime, timedelta, timezone
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 SCHEMA = 2
 
 REF = "refs/tasks/index"
@@ -37,6 +37,9 @@ FIELDS = ("title", "status", "body")
 EPOCH = "0000-00-00T00:00:00+00:00"
 
 DRIVER_NAME = "gittask"
+
+# marks `--body` given with no value, meaning "open the editor"
+EDIT_SENTINEL = "\x00edit"
 
 # ---------------------------------------------------------------- terminal --
 
@@ -95,6 +98,38 @@ def now():
     # microsecond precision matters: these stamps are the tie-break when the
     # same field is edited on two machines, and second resolution collides
     return datetime.now(timezone.utc).isoformat()
+
+
+def interactive():
+    """Only prompt when a human is actually there.
+
+    This guard is load-bearing: agents and scripts call `git task add` with no
+    -b, and launching vi on them would hang forever with no way out.
+    """
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def edit_text(initial, header):
+    """Collect text in the user's editor. Comment lines are stripped.
+
+    The editor is whatever `git var GIT_EDITOR` says, which gives exactly the
+    precedence git itself uses — GIT_EDITOR, then core.editor, then VISUAL,
+    then EDITOR, falling back to vi. Delegating means `git task` honours the
+    same configuration as `git commit` with no separate setting to learn.
+    """
+    editor = git("var", "GIT_EDITOR").strip() or "vi"
+    path = os.path.join(git("rev-parse", "--absolute-git-dir").strip(), "TASK_EDITMSG")
+    with open(path, "w") as fh:
+        fh.write(initial or "")
+        fh.write("\n" + "".join(f"# {ln}\n" for ln in header.splitlines()))
+    # the sh -c "$editor \"$@\"" form is git's own, so editors configured with
+    # arguments (e.g. `code --wait`) work rather than being treated as a path
+    rc = subprocess.call(["sh", "-c", f'{editor} "$@"', editor, path])
+    if rc != 0:
+        die(f"editor exited with status {rc} — aborting")
+    with open(path) as fh:
+        text = fh.read()
+    return "\n".join(ln for ln in text.splitlines() if not ln.startswith("#")).strip()
 
 
 def default_remote():
@@ -453,7 +488,15 @@ def cmd_add(a):
     head = rev(REF)
     tasks = read_tree()
     tid = new_id(tasks)
-    tasks[tid] = new_task(tid, a.title, a.body, a.tag)
+    body = a.body
+    if body is None and not a.no_edit and not a.json and interactive():
+        body = edit_text(
+            "",
+            f"Body for task: {a.title}\n"
+            "Lines starting with '#' are ignored.\n"
+            "Save an empty file to leave the body blank.",
+        )
+    tasks[tid] = new_task(tid, a.title, body, a.tag)
     write_tree(tasks, f"task: add {tid} {a.title}", head)
     if a.json:
         emit(public(tasks[tid]))
@@ -544,7 +587,16 @@ def cmd_edit(a):
         set_field(t, "title", a.title, ts)
         changed.append("title")
     if a.body is not None:
-        set_field(t, "body", a.body, ts)
+        body = a.body
+        if body == EDIT_SENTINEL:
+            if a.json or not interactive():
+                die("--body needs a value when not running interactively")
+            body = edit_text(
+                t.get("body", ""),
+                f"Body for task: {t.get('title','')}\n"
+                "Lines starting with '#' are ignored.",
+            )
+        set_field(t, "body", body, ts)
         changed.append("body")
     if a.status:
         set_field(t, "status", a.status, ts)
@@ -736,8 +788,11 @@ def main():
 
     s = jsonable(sub.add_parser("add", help="add a task"))
     s.add_argument("title")
-    s.add_argument("-b", "--body")
+    s.add_argument("-b", "--body", help="body text; omit to compose in $EDITOR")
     s.add_argument("-t", "--tag", action="append")
+    s.add_argument(
+        "--no-edit", action="store_true", help="skip the editor, leave body empty"
+    )
     s.set_defaults(fn=cmd_add)
 
     s = jsonable(
@@ -766,7 +821,12 @@ def main():
     s = jsonable(sub.add_parser("edit", help="edit a task"))
     s.add_argument("id")
     s.add_argument("--title")
-    s.add_argument("--body")
+    s.add_argument(
+        "--body",
+        nargs="?",
+        const=EDIT_SENTINEL,
+        help="new body; pass with no value to edit in $EDITOR",
+    )
     s.add_argument("--status", choices=STATUSES)
     s.add_argument("-t", "--tag", action="append")
     s.add_argument("-u", "--untag", action="append")
