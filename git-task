@@ -1,0 +1,807 @@
+#!/usr/bin/env python3
+"""git-task — tasks stored as native git objects.
+
+Tasks live in a commit chain under refs/tasks/index. Each task is one blob
+named <id>.json in that commit's tree. Nothing is ever written to the working
+tree or the index, so `git status` stays clean and tasks never appear in a diff.
+
+Layout:
+    refs/tasks/index -> commit -> tree
+                                   a1b2c3.json  (blob)
+                                   d4e5f6.json  (blob)
+
+Merge model (schema 2): every field carries its own last-write timestamp, so
+merging is a state-based CRDT — commutative, associative and idempotent. Two
+machines editing different *fields of the same task* both keep their work, and
+convergence does not depend on sync order or on a common merge base.
+"""
+
+import argparse
+import copy
+import json
+import os
+import subprocess
+import sys
+import uuid
+from datetime import datetime, timedelta, timezone
+
+VERSION = "0.3.0"
+SCHEMA = 2
+
+REF = "refs/tasks/index"
+FETCH_SPEC = "+refs/tasks/*:refs/remotes/{remote}/tasks/*"
+
+STATUSES = ("open", "doing", "done")
+GLYPH = {"open": "○", "doing": "◐", "done": "●"}
+FIELDS = ("title", "status", "body")
+EPOCH = "0000-00-00T00:00:00+00:00"
+
+DRIVER_NAME = "gittask"
+
+# ---------------------------------------------------------------- terminal --
+
+COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def c(code, text):
+    return f"\033[{code}m{text}\033[0m" if COLOR else text
+
+
+dim = lambda t: c("2", t)
+bold = lambda t: c("1", t)
+red = lambda t: c("31", t)
+green = lambda t: c("32", t)
+yellow = lambda t: c("33", t)
+cyan = lambda t: c("36", t)
+
+
+def die(msg, code=1):
+    print(f"{red('error:')} {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def warn(msg):
+    print(f"{yellow('warning:')} {msg}", file=sys.stderr)
+
+
+# ---------------------------------------------------------------- plumbing --
+
+
+def git(*args, stdin=None, check=True):
+    p = subprocess.run(["git", *args], input=stdin, capture_output=True, text=True)
+    if check and p.returncode != 0:
+        die(p.stderr.strip() or f"git {' '.join(args)} failed")
+    return p.stdout
+
+
+def git_ok(*args, stdin=None):
+    p = subprocess.run(["git", *args], input=stdin, capture_output=True, text=True)
+    return p.returncode == 0, p.stdout, p.stderr.strip()
+
+
+def require_repo():
+    ok, out, _ = git_ok("rev-parse", "--git-dir")
+    if not ok:
+        die("not a git repository")
+    return out.strip()
+
+
+def rev(ref):
+    ok, out, _ = git_ok("rev-parse", "--verify", "--quiet", ref)
+    return out.strip() if ok and out.strip() else None
+
+
+def now():
+    # microsecond precision matters: these stamps are the tie-break when the
+    # same field is edited on two machines, and second resolution collides
+    return datetime.now(timezone.utc).isoformat()
+
+
+def default_remote():
+    ok, out, _ = git_ok("remote")
+    remotes = out.split()
+    if not remotes:
+        return None
+    return "origin" if "origin" in remotes else remotes[0]
+
+
+# ------------------------------------------------------------ task records --
+#
+# On disk a task looks like this. The top-level keys are the readable view;
+# _meta carries the merge metadata. `tags` and `updated` are *derived* from
+# _meta and are recomputed on every write, so the blob stays greppable.
+#
+#   {
+#     "id": "7fcbe1",
+#     "title": "fix the parser",
+#     "status": "open",
+#     "body": "",
+#     "tags": ["bug"],
+#     "created": "...",
+#     "updated": "...",
+#     "_meta": {
+#       "v": 2,
+#       "fields":  {"title": "<ts>", "status": "<ts>", "body": "<ts>"},
+#       "tags":    {"bug": ["<ts>", false], "old": ["<ts>", true]},
+#       "deleted": null
+#     }
+#   }
+
+
+def normalize(t):
+    """Bring a task up to schema 2. Schema 1 tasks carry no _meta at all, so
+    every field inherits the record-level `updated` stamp."""
+    m = t.get("_meta")
+    if isinstance(m, dict) and m.get("v") == SCHEMA:
+        m.setdefault("fields", {})
+        m.setdefault("tags", {})
+        m.setdefault("deleted", None)
+        return t
+    ts = t.get("updated") or t.get("created") or EPOCH
+    t["_meta"] = {
+        "v": SCHEMA,
+        "fields": {f: ts for f in FIELDS},
+        "tags": {tag: [ts, False] for tag in t.get("tags", []) or []},
+        "deleted": None,
+    }
+    return t
+
+
+def field_ts(t, f):
+    return t["_meta"]["fields"].get(f, EPOCH)
+
+
+def live_stamps(t):
+    """Every timestamp that represents the task being alive (not the tombstone)."""
+    return list(t["_meta"]["fields"].values()) + [
+        ts for ts, _ in t["_meta"]["tags"].values()
+    ]
+
+
+def refresh(t):
+    """Recompute the derived views from _meta."""
+    t["tags"] = sorted(k for k, (_, dead) in t["_meta"]["tags"].items() if not dead)
+    stamps = live_stamps(t)
+    d = t["_meta"]["deleted"]
+    if d:
+        stamps.append(d)
+    t["updated"] = max(stamps) if stamps else t.get("created", EPOCH)
+    return t
+
+
+def set_field(t, f, value, ts):
+    t[f] = value
+    t["_meta"]["fields"][f] = ts
+
+
+def set_tag(t, tag, dead, ts):
+    t["_meta"]["tags"][tag] = [ts, dead]
+
+
+def is_deleted(t):
+    """A tombstone only counts while it is newer than every live edit, so an
+    edit arriving from another machine naturally restores the task."""
+    d = t["_meta"]["deleted"]
+    if not d:
+        return False
+    return d >= max(live_stamps(t), default=EPOCH)
+
+
+def new_task(tid, title, body, tags):
+    ts = now()
+    t = {
+        "id": tid,
+        "title": title,
+        "status": "open",
+        "body": body or "",
+        "tags": [],
+        "created": ts,
+        "updated": ts,
+        "_meta": {"v": SCHEMA, "fields": {}, "tags": {}, "deleted": None},
+    }
+    for f, v in (("title", title), ("status", "open"), ("body", body or "")):
+        set_field(t, f, v, ts)
+    for tag in tags or []:
+        set_tag(t, tag, False, ts)
+    return refresh(t)
+
+
+# ------------------------------------------------------------------- merge --
+
+
+def merge_task(ours, theirs):
+    """State-based CRDT merge of one task. Returns (merged, taken, dropped).
+
+    `taken` names fields whose value came from `theirs`; `dropped` names fields
+    where ours won but theirs held a different value. Between them they account
+    for every value that does not survive the merge — per-field LWW still has
+    to discard one side when the *same* field moved on both machines, and that
+    is the only lossy case left, so it is reported rather than swallowed.
+
+    Commutative, associative and idempotent, so it needs no merge base and the
+    result does not depend on the order machines happen to sync in. Ties are
+    broken on the value itself, which keeps it deterministic when two clocks
+    produce byte-identical timestamps.
+    """
+    if ours is None and theirs is None:
+        return None, [], []
+    if ours is None:
+        return refresh(normalize(copy.deepcopy(theirs))), ["*"], []
+    if theirs is None:
+        return refresh(normalize(copy.deepcopy(ours))), [], []
+
+    a = normalize(copy.deepcopy(ours))
+    b = normalize(copy.deepcopy(theirs))
+    out = copy.deepcopy(a)
+    taken, dropped = [], []
+
+    # scalar fields: highest (timestamp, value) wins
+    for f in FIELDS:
+        av, bv = a.get(f), b.get(f)
+        ats, bts = field_ts(a, f), field_ts(b, f)
+        if (bts, str(bv)) > (ats, str(av)):
+            set_field(out, f, bv, bts)
+            taken.append(f)
+        elif av != bv and bts != EPOCH:
+            dropped.append(f)
+
+    # tags: per-tag LWW with tombstones, so concurrent adds of *different*
+    # tags both survive. On an exact timestamp tie, present beats absent.
+    for tag in set(a["_meta"]["tags"]) | set(b["_meta"]["tags"]):
+        ea, eb = a["_meta"]["tags"].get(tag), b["_meta"]["tags"].get(tag)
+        if ea is None:
+            out["_meta"]["tags"][tag] = list(eb)
+            taken.append("tags")
+        elif eb is None:
+            out["_meta"]["tags"][tag] = list(ea)
+        else:
+            ats, adead = ea
+            bts, bdead = eb
+            if bts > ats or (bts == ats and adead and not bdead):
+                out["_meta"]["tags"][tag] = list(eb)
+                if ea != eb:
+                    taken.append("tags")
+            else:
+                out["_meta"]["tags"][tag] = list(ea)
+
+    out["created"] = min(
+        a.get("created") or EPOCH, b.get("created") or EPOCH
+    )  # earliest creation wins
+    da, db = a["_meta"]["deleted"], b["_meta"]["deleted"]
+    out["_meta"]["deleted"] = max(filter(None, (da, db)), default=None)
+    if db and db != da:
+        taken.append("deleted")
+
+    return refresh(out), sorted(set(taken)), sorted(set(dropped))
+
+
+def merge_trees(ours, theirs):
+    """Merge two whole task sets. No merge base required."""
+    merged, notes = {}, []
+    for tid in set(ours) | set(theirs):
+        a, b = ours.get(tid), theirs.get(tid)
+        m, taken, dropped = merge_task(a, b)
+        if m is None:
+            continue
+        merged[tid] = m
+        if a is None:
+            notes.append(f"  {tid} added remotely")
+            continue
+        if b is None or taken == ["*"]:
+            continue
+        if taken:
+            notes.append(f"  {cyan(tid)} took {', '.join(taken)} from remote")
+        if dropped:
+            notes.append(
+                f"  {yellow(tid)} kept local {', '.join(dropped)} — "
+                f"remote had a different value, discarded"
+            )
+    return merged, notes
+
+
+# ------------------------------------------------------------------- store --
+
+
+def read_tree(ref=REF):
+    sha = rev(ref)
+    if sha is None:
+        return {}
+    tasks = {}
+    for line in git("ls-tree", sha).splitlines():
+        meta, _, name = line.partition("\t")
+        if not name.endswith(".json"):
+            continue
+        blob = meta.split()[2]
+        try:
+            tasks[name[:-5]] = normalize(json.loads(git("cat-file", "-p", blob)))
+        except json.JSONDecodeError:
+            warn(f"skipping malformed task blob {name}")
+    return tasks
+
+
+def write_tree(tasks, message, expect, parents=None):
+    """Commit `tasks` and move REF from `expect` to the new commit (CAS)."""
+    entries = []
+    for tid in sorted(tasks):
+        body = json.dumps(tasks[tid], indent=2, sort_keys=True) + "\n"
+        blob = git("hash-object", "-w", "--stdin", stdin=body).strip()
+        entries.append(f"100644 blob {blob}\t{tid}.json")
+    tree = git("mktree", stdin="".join(e + "\n" for e in entries)).strip()
+
+    if parents is None:
+        parents = [expect] if expect else []
+    args = ["commit-tree", tree]
+    for p in parents:
+        args += ["-p", p]
+    args += ["-m", message]
+    commit = git(*args).strip()
+
+    ok, _, err = git_ok("update-ref", REF, commit, expect or "")
+    if not ok:
+        die(f"task ref moved while writing (another process?)\n  {err}\n  retry")
+    return commit
+
+
+def resolve(tasks, prefix, allow_deleted=False):
+    pool = tasks if allow_deleted else {k: v for k, v in tasks.items() if not is_deleted(v)}
+    if prefix in pool:
+        return prefix
+    hits = [t for t in pool if t.startswith(prefix)]
+    if not hits and not allow_deleted and prefix in tasks:
+        die(f"task '{prefix}' is deleted — restore it with: git task restore {prefix}")
+    if not hits:
+        die(f"no task matching '{prefix}'")
+    if len(hits) > 1:
+        die(f"ambiguous id '{prefix}': {', '.join(sorted(hits))}")
+    return hits[0]
+
+
+def new_id(tasks):
+    while True:
+        tid = uuid.uuid4().hex[:6]
+        if tid not in tasks:
+            return tid
+
+
+# -------------------------------------------------------------- formatting --
+
+
+def public(t):
+    """Stable machine-facing projection of a task.
+
+    Deliberately omits _meta: that is merge bookkeeping, and anything consuming
+    --json should not grow a dependency on it. The one thing callers do need
+    from it — whether the task is tombstoned — is exposed as a plain boolean.
+    """
+    return {
+        "id": t.get("id"),
+        "title": t.get("title", ""),
+        "status": t.get("status", "open"),
+        "body": t.get("body", ""),
+        "tags": t.get("tags", []),
+        "created": t.get("created"),
+        "updated": t.get("updated"),
+        "deleted": is_deleted(t),
+    }
+
+
+def emit(obj):
+    json.dump(obj, sys.stdout, indent=2, sort_keys=True)
+    sys.stdout.write("\n")
+
+
+def fmt_row(tid, t, width=0):
+    status = t.get("status", "open")
+    paint = {"open": lambda s: s, "doing": yellow, "done": green}.get(status, dim)
+    g = GLYPH.get(status, "?")
+    tags = " ".join(f"#{x}" for x in t.get("tags", []))
+    line = f"{cyan(tid)}  {paint(g)} {paint(status.ljust(5))}  {t.get('title','').ljust(width)}"
+    return line.rstrip() + (f"  {dim(tags)}" if tags else "")
+
+
+def show_task(tid, t):
+    mark = red(" (deleted)") if is_deleted(t) else ""
+    print(f"{cyan(tid)}  {bold(t.get('title',''))}{mark}")
+    print(f"  status   {t.get('status','open')}")
+    if t.get("tags"):
+        print(f"  tags     {' '.join('#' + x for x in t['tags'])}")
+    print(f"  created  {t.get('created','?')}")
+    print(f"  updated  {t.get('updated','?')}")
+    if t.get("body"):
+        print()
+        for line in t["body"].splitlines():
+            print(f"  {line}")
+
+
+# ---------------------------------------------------------------- commands --
+
+
+def register_driver():
+    """Register the field-level merge driver with git."""
+    git("config", f"merge.{DRIVER_NAME}.name", "git-task field-level merge")
+    git("config", f"merge.{DRIVER_NAME}.driver", "git task merge-driver %O %A %B")
+
+
+def cmd_init(a):
+    require_repo()
+    register_driver()
+    print(f"{green('registered')} merge driver {bold(DRIVER_NAME)}")
+    print(dim("  used when task JSON is merged by git itself; sync merges in-process"))
+
+    remote = a.remote or default_remote()
+    if not remote:
+        print("no remote configured; tasks stay local")
+        return
+    spec = FETCH_SPEC.format(remote=remote)
+    existing = git("config", "--get-all", f"remote.{remote}.fetch", check=False).splitlines()
+    if spec in existing:
+        print(f"already initialized for remote {bold(remote)}")
+    else:
+        git("config", "--add", f"remote.{remote}.fetch", spec)
+        print(f"{green('initialized')} — added fetch refspec for {bold(remote)}")
+    print(dim(f"  {spec}"))
+    print(
+        dim(
+            f"  tasks land in refs/remotes/{remote}/tasks/* on fetch, leaving your\n"
+            "  local refs/tasks/index untouched. run 'git task sync' to merge."
+        )
+    )
+
+
+def cmd_add(a):
+    require_repo()
+    head = rev(REF)
+    tasks = read_tree()
+    tid = new_id(tasks)
+    tasks[tid] = new_task(tid, a.title, a.body, a.tag)
+    write_tree(tasks, f"task: add {tid} {a.title}", head)
+    if a.json:
+        emit(public(tasks[tid]))
+        return
+    print(f"{green('added')} {cyan(tid)}  {a.title}")
+
+
+def cmd_list(a):
+    require_repo()
+    tasks = read_tree()
+    if not tasks:
+        if a.json:
+            emit([])
+            return
+        print(dim('no tasks — create one with: git task add "..."'))
+        return
+    rows = [(k, t) for k, t in tasks.items() if is_deleted(t) == bool(a.deleted)]
+    if a.status:
+        rows = [(k, t) for k, t in rows if t.get("status") == a.status]
+    elif not a.all and not a.deleted:
+        rows = [(k, t) for k, t in rows if t.get("status") != "done"]
+    if a.tag:
+        rows = [(k, t) for k, t in rows if a.tag in t.get("tags", [])]
+    order = {"doing": 0, "open": 1, "done": 2}
+    rows.sort(key=lambda kv: (order.get(kv[1].get("status"), 9), kv[1].get("created", "")))
+    if a.json:
+        emit([public(t) for _, t in rows])
+        return
+    if not rows:
+        print(dim("no matching tasks"))
+        return
+    width = max(len(t.get("title", "")) for _, t in rows)
+    for tid, t in rows:
+        print(fmt_row(tid, t, width))
+
+
+def cmd_show(a):
+    require_repo()
+    tasks = read_tree()
+    tid = resolve(tasks, a.id, allow_deleted=True)
+    if a.json:
+        emit(public(tasks[tid]))
+        return
+    show_task(tid, tasks[tid])
+
+
+def _set_status(a, status):
+    require_repo()
+    head = rev(REF)
+    tasks = read_tree()
+    tid = resolve(tasks, a.id)
+    if tasks[tid].get("status") == status:
+        if a.json:
+            emit(public(tasks[tid]))
+            return
+        print(dim(f"{tid} is already {status}"))
+        return
+    set_field(tasks[tid], "status", status, now())
+    refresh(tasks[tid])
+    write_tree(tasks, f"task: {status} {tid}", head)
+    if a.json:
+        emit(public(tasks[tid]))
+        return
+    print(f"{green(status)} {cyan(tid)}  {tasks[tid].get('title','')}")
+
+
+def cmd_start(a):
+    _set_status(a, "doing")
+
+
+def cmd_done(a):
+    _set_status(a, "done")
+
+
+def cmd_reopen(a):
+    _set_status(a, "open")
+
+
+def cmd_edit(a):
+    require_repo()
+    head = rev(REF)
+    tasks = read_tree()
+    tid = resolve(tasks, a.id)
+    t = tasks[tid]
+    ts = now()
+    changed = []
+    if a.title:
+        set_field(t, "title", a.title, ts)
+        changed.append("title")
+    if a.body is not None:
+        set_field(t, "body", a.body, ts)
+        changed.append("body")
+    if a.status:
+        set_field(t, "status", a.status, ts)
+        changed.append("status")
+    for tag in a.tag or []:
+        set_tag(t, tag, False, ts)
+        changed.append("tags")
+    for tag in a.untag or []:
+        set_tag(t, tag, True, ts)
+        changed.append("tags")
+    if not changed:
+        die("nothing to change — pass --title/--body/--status/--tag/--untag")
+    refresh(t)
+    write_tree(tasks, f"task: edit {tid} ({', '.join(dict.fromkeys(changed))})", head)
+    if a.json:
+        emit(public(t))
+        return
+    print(f"{green('updated')} {cyan(tid)}  {t.get('title','')}")
+
+
+def cmd_rm(a):
+    require_repo()
+    head = rev(REF)
+    tasks = read_tree()
+    tid = resolve(tasks, a.id)
+    t = tasks[tid]
+    t["_meta"]["deleted"] = now()
+    refresh(t)
+    write_tree(tasks, f"task: remove {tid} {t.get('title','')}", head)
+    if a.json:
+        emit(public(t))
+        return
+    print(f"{green('removed')} {cyan(tid)}  {t.get('title','')}")
+    print(dim(f"  tombstoned — restore with: git task restore {tid}"))
+
+
+def cmd_restore(a):
+    require_repo()
+    head = rev(REF)
+    tasks = read_tree()
+    tid = resolve(tasks, a.id, allow_deleted=True)
+    t = tasks[tid]
+    if not is_deleted(t):
+        if a.json:
+            emit(public(t))
+            return
+        print(dim(f"{tid} is not deleted"))
+        return
+    # clearing the tombstone is not enough: another machine may still hold it,
+    # so bump a live stamp that will outrank the tombstone when they merge
+    t["_meta"]["deleted"] = None
+    set_field(t, "status", t.get("status", "open"), now())
+    refresh(t)
+    write_tree(tasks, f"task: restore {tid} {t.get('title','')}", head)
+    if a.json:
+        emit(public(t))
+        return
+    print(f"{green('restored')} {cyan(tid)}  {t.get('title','')}")
+
+
+def cmd_log(a):
+    require_repo()
+    if rev(REF) is None:
+        print(dim("no task history yet"))
+        return
+    print(git("log", f"-n{a.n}", "--format=%h %ad %s", "--date=short", REF), end="")
+
+
+def cmd_gc(a):
+    require_repo()
+    head = rev(REF)
+    tasks = read_tree()
+    cutoff = datetime.now(timezone.utc) - timedelta(days=a.older_than)
+    doomed = []
+    for tid, t in tasks.items():
+        if not is_deleted(t):
+            continue
+        try:
+            when = datetime.fromisoformat(t["_meta"]["deleted"])
+        except (TypeError, ValueError):
+            continue
+        if when < cutoff:
+            doomed.append(tid)
+    if not doomed:
+        print(dim(f"no tombstones older than {a.older_than} days"))
+        return
+    for tid in doomed:
+        print(f"  purging {tid}  {tasks[tid].get('title','')}")
+        del tasks[tid]
+    if a.dry_run:
+        print(dim("dry run — nothing written"))
+        return
+    write_tree(tasks, f"task: gc {len(doomed)} tombstone(s)", head)
+    print(f"{green('purged')} {len(doomed)} tombstone(s)")
+    warn(
+        "a clone that has not synced since the purge will resurrect these "
+        "tasks on its next sync"
+    )
+
+
+def cmd_merge_driver(a):
+    """git merge driver: %O %A %B. Writes the merged result over %A."""
+    def load(path):
+        try:
+            with open(path) as fh:
+                text = fh.read().strip()
+            return normalize(json.loads(text)) if text else None
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    merged, _, _ = merge_task(load(a.ours), load(a.theirs))
+    if merged is None:
+        return 1
+    with open(a.ours, "w") as fh:
+        fh.write(json.dumps(merged, indent=2, sort_keys=True) + "\n")
+    return 0
+
+
+def cmd_sync(a):
+    require_repo()
+    remote = a.remote or default_remote()
+    if not remote:
+        die("no remote configured")
+    tracking = f"refs/remotes/{remote}/tasks/index"
+
+    print(f"fetching {bold(remote)} …")
+    ok, _, err = git_ok("fetch", remote, FETCH_SPEC.format(remote=remote))
+    if not ok:
+        die(f"fetch failed: {err}")
+
+    local, upstream = rev(REF), rev(tracking)
+
+    if upstream is None and local is None:
+        print(dim("nothing to sync"))
+        return
+    if upstream is not None:
+        if local is None:
+            git("update-ref", REF, upstream, "")
+            print(f"{green('pulled')} {len(read_tree())} task(s) from {remote}")
+        elif local == upstream:
+            print(dim("already up to date"))
+        else:
+            ok_b, base_out, _ = git_ok("merge-base", local, upstream)
+            base = base_out.strip() if ok_b else None
+            if base == upstream:
+                print(dim("local is ahead"))
+            elif base == local:
+                git("update-ref", REF, upstream, local)
+                print(f"{green('fast-forward')} to {upstream[:7]}")
+            else:
+                merged, notes = merge_trees(read_tree(local), read_tree(upstream))
+                for n in notes:
+                    print(n)
+                write_tree(
+                    merged, f"task: merge {remote}", local, parents=[local, upstream]
+                )
+                print(f"{green('merged')} — {len(merged)} task(s)")
+
+    if a.no_push:
+        print(dim("skipping push (--no-push)"))
+        return
+    ok, _, err = git_ok("push", remote, f"{REF}:{REF}")
+    if not ok:
+        die(f"push failed — run 'git task sync' again\n  {err}")
+    print(f"{green('pushed')} to {remote}")
+
+
+# -------------------------------------------------------------------- main --
+
+
+def main():
+    p = argparse.ArgumentParser(
+        prog="git task",
+        description="tasks stored as native git objects (refs/tasks/index)",
+    )
+    p.add_argument("--version", action="version", version=f"git-task {VERSION}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def jsonable(parser):
+        """Every command that yields task data can emit it as JSON."""
+        parser.add_argument(
+            "--json", action="store_true", help="emit task data as JSON"
+        )
+        return parser
+
+    s = sub.add_parser("init", help="configure this repo to sync tasks")
+    s.add_argument("--remote")
+    s.set_defaults(fn=cmd_init)
+
+    s = jsonable(sub.add_parser("add", help="add a task"))
+    s.add_argument("title")
+    s.add_argument("-b", "--body")
+    s.add_argument("-t", "--tag", action="append")
+    s.set_defaults(fn=cmd_add)
+
+    s = jsonable(
+        sub.add_parser("list", aliases=["ls"], help="list tasks (open by default)")
+    )
+    s.add_argument("-a", "--all", action="store_true", help="include done")
+    s.add_argument("-s", "--status", choices=STATUSES)
+    s.add_argument("-t", "--tag")
+    s.add_argument("--deleted", action="store_true", help="show tombstoned tasks")
+    s.set_defaults(fn=cmd_list)
+
+    s = jsonable(sub.add_parser("show", help="show one task"))
+    s.add_argument("id")
+    s.set_defaults(fn=cmd_show)
+
+    for name, fn, helptext in (
+        ("start", cmd_start, "mark a task doing"),
+        ("done", cmd_done, "mark a task done"),
+        ("reopen", cmd_reopen, "mark a task open"),
+        ("restore", cmd_restore, "undelete a task"),
+    ):
+        s = jsonable(sub.add_parser(name, help=helptext))
+        s.add_argument("id")
+        s.set_defaults(fn=fn)
+
+    s = jsonable(sub.add_parser("edit", help="edit a task"))
+    s.add_argument("id")
+    s.add_argument("--title")
+    s.add_argument("--body")
+    s.add_argument("--status", choices=STATUSES)
+    s.add_argument("-t", "--tag", action="append")
+    s.add_argument("-u", "--untag", action="append")
+    s.set_defaults(fn=cmd_edit)
+
+    s = jsonable(sub.add_parser("rm", help="remove a task (tombstoned, restorable)"))
+    s.add_argument("id")
+    s.set_defaults(fn=cmd_rm)
+
+    s = sub.add_parser("log", help="task history")
+    s.add_argument("-n", type=int, default=20)
+    s.set_defaults(fn=cmd_log)
+
+    s = sub.add_parser("gc", help="purge old tombstones")
+    s.add_argument("--older-than", type=int, default=90, metavar="DAYS")
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(fn=cmd_gc)
+
+    s = sub.add_parser("sync", help="fetch, merge and push tasks")
+    s.add_argument("--remote")
+    s.add_argument("--no-push", action="store_true")
+    s.set_defaults(fn=cmd_sync)
+
+    s = sub.add_parser("merge-driver", help=argparse.SUPPRESS)
+    s.add_argument("base")
+    s.add_argument("ours")
+    s.add_argument("theirs")
+    s.set_defaults(fn=cmd_merge_driver)
+
+    a = p.parse_args()
+    sys.exit(a.fn(a) or 0)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)

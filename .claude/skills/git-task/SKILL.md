@@ -1,0 +1,154 @@
+---
+name: git-task
+description: Read and manage tasks stored as native git objects via the `git task` command. Use whenever the user refers to tasks, todos, issues, or a backlog in a repo that has a refs/tasks/index ref or a git-task install — e.g. "what am I working on", "add a task", "mark that done", "sync my tasks", "what's left". Also use before concluding a repo has no tasks: tasks are invisible to git status, git log, and the GitHub UI.
+---
+
+# git-task
+
+Tasks live in git's object database under `refs/tasks/index`, not as files.
+
+```
+refs/tasks/index -> commit -> tree -> <id>.json (one blob per task)
+```
+
+**They are invisible to normal git.** `git status` is clean, `git log` shows
+nothing, the GitHub web UI shows an empty repo. Never conclude a repo has no
+tasks from those — run `git task list` or check `git rev-parse refs/tasks/index`.
+
+## Check availability first
+
+```sh
+command -v git-task           # installed?
+git rev-parse refs/tasks/index 2>/dev/null   # any tasks in this repo?
+```
+
+If `git-task` is missing, say so — do not fall back to inventing a TODO file.
+
+## Commands
+
+```sh
+git task list                 # open + doing (default view)
+git task list -a              # include done
+git task list -s doing        # filter by status: open | doing | done
+git task list -t bug          # filter by tag
+git task list --deleted       # tombstoned tasks
+git task show <id>            # full detail incl. body
+
+git task add "title" -b "body" -t tag -t tag2
+git task start <id>           # -> doing
+git task done <id>            # -> done
+git task reopen <id>          # -> open
+git task edit <id> --title T --body B --status S -t addtag -u removetag
+git task rm <id>              # tombstone (recoverable)
+git task restore <id>
+
+git task log                  # change history
+git task sync                 # fetch + merge + push
+git task gc --older-than 90 --dry-run
+```
+
+IDs are 6 hex chars and may be abbreviated like git shas (`git task show 81a`).
+An ambiguous prefix exits 1 with the candidates listed.
+
+## Reading tasks: use --json
+
+**Prefer `--json` over parsing the human output.** It is supported on `list`,
+`show`, `add`, `edit`, `start`, `done`, `reopen`, `rm` and `restore`.
+
+```sh
+git task list --json          # JSON array (empty store or no match -> [])
+git task show <id> --json     # single JSON object
+git task add "title" --json   # returns the created task, incl. its new id
+```
+
+Every one returns the same object shape:
+
+```json
+{
+  "id": "81aaef", "title": "umv-356", "status": "done",
+  "body": "", "tags": [], "deleted": false,
+  "created": "2026-...", "updated": "2026-..."
+}
+```
+
+`add --json` is the reliable way to capture a generated id — do not scrape it
+from the `added 81aaef  …` line.
+
+The same status filters apply in JSON mode, so **`list --json` omits done tasks
+unless you pass `-a`**, and tombstoned tasks only appear with `--deleted`.
+
+Errors do not produce JSON: on failure stdout is empty, the message goes to
+stderr, and the exit code is 1. Check the exit code before parsing stdout.
+
+### Fallback: human output
+
+Column-aligned, and **all color is dropped when piped**, so it is parseable:
+
+```
+81aaef  ● done   umv-356  #bug
+  $1      $2 $3    $4...
+```
+
+`$1` = id, `$3` = status. The glyph in `$2` is plain UTF-8 (`○` open, `◐` doing,
+`●` done), not an escape code.
+
+### Never write task blobs yourself
+
+The on-disk blobs carry an extra `_meta` key holding per-field merge timestamps.
+`--json` deliberately hides it. Do not hand-edit it and do not write blobs
+directly — always go through `git task`, which stamps the timestamps and does a
+compare-and-swap on the ref. Writing raw blobs corrupts the merge model.
+
+## Gotchas that will bite you
+
+- **`git task --help` fails** with "No manual entry" — git redirects `--help` to
+  `man`. Use `git task -h`.
+- **`git push` does not push tasks.** Only `git task sync` does. Never tell the
+  user their tasks are pushed because a normal push succeeded.
+- **A fresh clone has no tasks** until `git task init` runs (it adds the fetch
+  refspec) followed by `git task sync`. Forks, `actions/checkout` and
+  `git archive` do not carry them either.
+- **`rm` tombstones rather than erasing.** The blob stays in the tree; `list`
+  filters it. Use `restore` to bring it back, not `add`.
+- **`error: task ref moved while writing`** means a concurrent write won the
+  compare-and-swap. Just re-run the command.
+- **Do not `git task gc`** unless the user explicitly asks. Purging a tombstone
+  that another clone has not seen resurrects the task there.
+
+## Sync output is meaningful — relay it
+
+`git task sync` merges field-by-field (a CRDT), so concurrent edits to
+*different* fields of the same task all survive silently. But the same field
+edited on two machines is last-write-wins, and the losing value is **discarded**.
+Sync prints exactly that:
+
+```
+164189 took title from remote
+164189 kept local title — remote had a different value, discarded
+```
+
+Surface those lines to the user verbatim. They are the only record that data was
+dropped.
+
+## Typical flows
+
+Answering "what am I working on":
+
+```sh
+git task list
+```
+
+Capturing work mid-conversation and keeping the id:
+
+```sh
+git task add "fix the parser panic on empty input" -t bug --json
+```
+
+Closing out and sharing:
+
+```sh
+git task done 81a && git task sync
+```
+
+Do not commit anything or run `git task sync` unless the user asked — sync
+pushes to the remote.

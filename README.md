@@ -1,0 +1,186 @@
+# git-task
+
+Tasks stored as native git objects. No files in your working tree, no diff
+noise, no service, no account — the tasks travel with the repo.
+
+```
+$ git task add "fix the parser" -t bug
+added 7fcbe1  fix the parser
+
+$ git task list
+35fc57  ◐ doing  ship v1
+7fcbe1  ○ open   fix the parser  #bug
+eb104a  ○ open   write README    #docs
+
+$ git status --porcelain
+                                  # ← nothing. tasks are not files.
+```
+
+## Install
+
+Anywhere on your `PATH`, named `git-task`:
+
+```sh
+ln -s "$PWD/git-task" ~/.local/bin/git-task
+```
+
+Git then dispatches `git task …` to it. Python 3.8+, stdlib only, no
+dependencies.
+
+## Use
+
+```sh
+git task init                     # configure sync + register the merge driver
+git task add "title" -b body -t tag
+git task list                     # open + doing; -a all, --deleted tombstones
+git task show <id>                # ids may be abbreviated, like git
+git task start|done|reopen <id>
+git task edit <id> --title … --status … -t tag -u tag
+git task rm <id>                  # tombstoned, not erased
+git task restore <id>
+git task log                      # who changed what, when
+git task gc --older-than 90       # purge old tombstones
+git task sync                     # fetch, merge, push
+```
+
+Use `git task -h` for help — **not** `git task --help`, which git redirects to
+a nonexistent man page. That is git's dispatch behaviour, not a bug here.
+
+### Scripting
+
+Add `--json` to `list`, `show`, `add`, `edit`, `start`, `done`, `reopen`, `rm`
+or `restore` to get machine-readable output instead of the terminal view:
+
+```sh
+$ git task add "fix the parser" -t bug --json
+{
+  "id": "5768fa", "title": "fix the parser", "status": "open",
+  "body": "", "tags": ["bug"], "deleted": false,
+  "created": "2026-…", "updated": "2026-…"
+}
+```
+
+`list --json` returns an array, empty (`[]`) when nothing matches. The `_meta`
+merge bookkeeping is deliberately omitted; the only part callers need,
+whether the task is tombstoned, is exposed as the `deleted` boolean. Status
+filters still apply, so pass `-a` if you want done tasks. On error, stdout stays
+empty, the message goes to stderr, and the exit code is 1.
+
+## How it works
+
+```
+refs/tasks/index -> commit -> tree
+                               7fcbe1.json   (blob)
+                               eb104a.json   (blob)
+```
+
+Git's object database is a content-addressed key-value store, and a ref is just
+a named pointer into it. Nothing requires a ref to live under `refs/heads/`.
+Tasks are written with `hash-object` / `mktree` / `commit-tree`, so the working
+tree and index are never touched.
+
+**Objects only survive if a ref reaches them.** An unreferenced blob is deleted
+by `git gc --prune=now`. `refs/tasks/index` is what keeps the store alive.
+
+Three structural choices:
+
+**A commit chain, not one ref per task.** A ref may point straight at a blob,
+and GitHub accepts that — but such a ref cannot be updated on a remote without
+`--force`, and force is a blind overwrite with no lost-update protection.
+Commits have ancestry, so a stale push is *rejected* rather than silently
+winning. One ref to sync instead of N, plus free history.
+
+**One file per task id.** Two machines touching different tasks produce trees
+that merge with zero conflicts.
+
+**Writes are compare-and-swap.** Every update runs
+`git update-ref refs/tasks/index <new> <old>`, so a concurrent local write is
+caught instead of clobbering.
+
+## The merge model
+
+Every field carries its own last-write timestamp under `_meta`, which makes
+merging a **state-based CRDT**: commutative, associative and idempotent.
+
+```json
+{
+  "id": "7fcbe1", "title": "fix the parser", "status": "open",
+  "tags": ["bug"], "created": "…", "updated": "…",
+  "_meta": {
+    "v": 2,
+    "fields":  {"title": "<ts>", "status": "<ts>", "body": "<ts>"},
+    "tags":    {"bug": ["<ts>", false], "old": ["<ts>", true]},
+    "deleted": null
+  }
+}
+```
+
+`tags` and `updated` are *derived* from `_meta` on every write, so the blob
+stays readable and greppable.
+
+What the properties buy you:
+
+- **No merge base needed.** Merging is a pure function of the two states, so it
+  works even across unrelated histories.
+- **Sync order does not matter.** Any order in which machines exchange state
+  reaches the same result.
+- **Editing different fields of the same task no longer loses work.** One
+  machine retitling a task while another closes it and adds a tag keeps all
+  three changes.
+- **Tags are per-tag with tombstones**, so concurrent adds of different tags
+  both survive.
+- **Deletes are tombstones**, so a delete on one machine and an edit on another
+  resolve by timestamp instead of by accident. An edit newer than the tombstone
+  restores the task.
+
+Ties on identical timestamps are broken on the value itself, keeping the result
+deterministic when two clocks emit byte-identical stamps.
+
+Schema 1 tasks upgrade automatically on read: every field inherits the old
+record-level `updated` stamp.
+
+### Registering the driver with git
+
+`git task init` also registers a real git merge driver:
+
+```
+merge.gittask.driver = git task merge-driver %O %A %B
+```
+
+`git task sync` does not need it — it merges in-process. The driver matters if
+you ever check task JSON out into a working tree and let `git merge` handle it;
+with `*.json merge=gittask` in `.gitattributes`, git resolves task files
+field-by-field instead of producing conflict markers.
+
+## Limitations
+
+Known, and real:
+
+- **The same field edited on both machines is still last-write-wins.** Per-field
+  merge shrinks the conflict window; it does not remove it. The discarded value
+  is reported in both directions (`took title from remote` /
+  `kept local title — remote had a different value, discarded`), but it is gone.
+- **Timestamp tie-breaks trust local clocks.** Skewed clocks resolve wrongly.
+- **`git task gc` can resurrect tasks.** Purging a tombstone that another clone
+  has not seen yet means that clone reintroduces the task on its next sync.
+  Default is 90 days for that reason.
+- **Nothing is visible on GitHub.** Custom refs render nowhere in the web UI. A
+  repo holding only tasks displays as empty. Anyone without this tool installed
+  sees no tasks at all.
+- **Tasks do not travel by default.** A fresh `git clone` fetches none of them
+  until `git task init` runs. Forks do not copy custom ref namespaces,
+  `actions/checkout` will not have them, and `git archive` drops them.
+- **`git push` alone does not push tasks.** Only `git task sync` does.
+- **No access control.** Anyone who can push can rewrite all task history.
+- **Other forges are unverified.** Custom namespaces were tested against GitHub
+  and plain remotes only; GitLab, Bitbucket and Gerrit may differ.
+
+## Scope
+
+Built solo-first, where the model genuinely fits: one person, several machines,
+tasks that belong to a repo rather than to a tracker. The v2 merge model makes
+small-team use viable too.
+
+What is still missing for teams is visibility — a bridge that renders tasks to
+markdown on a branch or mirrors them to Issues, so people without the tool can
+see them. The storage layer was never the hard part.
