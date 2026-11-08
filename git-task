@@ -357,8 +357,25 @@ def read_tree(ref=REF):
     return tasks
 
 
-def write_tree(tasks, message, expect, parents=None):
-    """Commit `tasks` and move REF from `expect` to the new commit (CAS)."""
+def write_tree(tasks, message, expect, parents=None, purged=()):
+    """Commit `tasks` and move REF from `expect` to the new commit (CAS).
+
+    Refuses a write that loses a task present at `expect`: deletion is a
+    tombstone, and only gc, naming its ids in `purged`, may erase one.
+    """
+    if expect:
+        before = git("ls-tree", "--full-tree", "--name-only", expect).split()
+        lost = sorted(
+            n[:-5] for n in before
+            if n.endswith(".json") and n[:-5] not in tasks and n[:-5] not in purged
+        )
+        if lost:
+            die(
+                f"refusing to write: {len(lost)} task(s) would be dropped "
+                f"without a tombstone ({', '.join(lost[:5])}"
+                f"{', …' if len(lost) > 5 else ''})\n"
+                f"  this is a bug in git-task; nothing was written"
+            )
     entries = []
     for tid in sorted(tasks):
         body = json.dumps(tasks[tid], indent=2, sort_keys=True) + "\n"
@@ -692,7 +709,7 @@ def cmd_gc(a):
     if a.dry_run:
         print(dim("dry run — nothing written"))
         return
-    write_tree(tasks, f"task: gc {len(doomed)} tombstone(s)", head)
+    write_tree(tasks, f"task: gc {len(doomed)} tombstone(s)", head, purged=doomed)
     print(f"{green('purged')} {len(doomed)} tombstone(s)")
     warn(
         "a clone that has not synced since the purge will resurrect these "

@@ -118,6 +118,13 @@ that merge with zero conflicts.
 `git update-ref refs/tasks/index <new> <old>`, so a concurrent local write is
 caught instead of clobbering.
 
+**Writes never lose a task.** Before committing, a write checks that every task
+in the tree it replaces is still there. Deletion is a tombstone, and only
+`gc` may purge one. A write that would drop a task is refused, so a bug in
+how the store is read cannot wipe it.
+
+Tests: `python3 -m unittest discover tests`.
+
 ## The merge model
 
 Every field carries its own last-write timestamp under `_meta`, which makes
