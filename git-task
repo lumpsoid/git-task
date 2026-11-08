@@ -342,7 +342,10 @@ def read_tree(ref=REF):
     if sha is None:
         return {}
     tasks = {}
-    for line in git("ls-tree", sha).splitlines():
+    # --full-tree: without it ls-tree lists only paths under the cwd, so a
+    # run from a subdirectory reads an empty store and the next write drops
+    # every task
+    for line in git("ls-tree", "--full-tree", sha).splitlines():
         meta, _, name = line.partition("\t")
         if not name.endswith(".json"):
             continue
