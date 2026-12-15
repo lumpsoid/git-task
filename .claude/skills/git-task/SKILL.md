@@ -36,6 +36,7 @@ git task show <id>            # full detail incl. body
 
 git task add "title" -b "body" -t tag -t tag2
 git task add "title" --no-edit          # explicit: no body
+git task add "title" -F body.md         # long body from a file ('-' = stdin)
 git task start <id>           # -> doing
 git task done <id>            # -> done
 git task reopen <id>          # -> open
@@ -110,6 +111,9 @@ compare-and-swap on the ref. Writing raw blobs corrupts the merge model.
   `--json` — so a body you do not pass is simply empty, not prompted for. Same
   for `git task edit <id> --body`, which errors if given no value
   non-interactively rather than hanging.
+- **Long body? Write it to a file and pass `-F <path>`**, on `add` or `edit`.
+  Never `-b "$(cat file)"`: the `$(...)` substitution needs its own approval,
+  which a background run cannot get, so the command is refused.
 - **`git push` does not push tasks.** Only `git task sync` does. Never tell the
   user their tasks are pushed because a normal push succeeded.
 - **A fresh clone has no tasks** until `git task init` runs (it adds the fetch

@@ -24,7 +24,7 @@ def load_module():
     return mod
 
 
-class StoreTest(unittest.TestCase):
+class RepoTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.repo = Path(self._tmp.name)
@@ -67,6 +67,8 @@ class StoreTest(unittest.TestCase):
         names = self.git("ls-tree", "--full-tree", "--name-only", "refs/tasks/index")
         return {n[:-5] for n in names.split()}
 
+
+class StoreTest(RepoTest):
     def test_add_from_subdirectory_keeps_existing_tasks(self):
         first = self.add("from the root")
         second = self.add("from a subdirectory", cwd=self.sub)
@@ -101,6 +103,44 @@ class StoreTest(unittest.TestCase):
         p = self.task("gc", "--older-than", "-1")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.stored_ids(), {keep})
+
+
+class BodyFileTest(RepoTest):
+    BODY = "line one\n\n$(not expanded) `nor this`\n"
+
+    def body_of(self, tid):
+        p = self.task("show", tid, "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)["body"]
+
+    def test_add_reads_body_from_file_relative_to_cwd(self):
+        (self.sub / "body.md").write_text(self.BODY)
+        p = self.task("add", "t", "-F", "body.md", "--json", cwd=self.sub)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.body_of(json.loads(p.stdout)["id"]), self.BODY.rstrip("\n"))
+
+    def test_edit_reads_body_from_stdin(self):
+        tid = self.add("t")
+        p = subprocess.run(
+            [sys.executable, str(SCRIPT), "edit", tid, "--body-file", "-"],
+            cwd=self.repo, env=self._env, input=self.BODY,
+            capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.body_of(tid), self.BODY.rstrip("\n"))
+
+    def test_missing_file_writes_nothing(self):
+        tid = self.add("t")
+        p = self.task("edit", tid, "-F", "nope.md")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("nope.md", p.stderr)
+        self.assertEqual(self.stored_ids(), {tid})
+        self.assertEqual(self.body_of(tid), "")
+
+    def test_body_and_body_file_are_exclusive(self):
+        (self.repo / "b").write_text("x")
+        p = self.task("add", "t", "-b", "y", "-F", "b")
+        self.assertNotEqual(p.returncode, 0)
 
 
 if __name__ == "__main__":

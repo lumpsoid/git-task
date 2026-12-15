@@ -33,6 +33,7 @@ dependencies.
 git task init                     # configure sync + register the merge driver
 git task add "title" -t tag       # no -b: composes the body in your editor
 git task add "title" -b body      # or pass it inline
+git task add "title" -F body.md   # or read it from a file ('-' = stdin)
 git task add "title" --no-edit    # or skip the body entirely
 git task list                     # open + doing; -a all, --deleted tombstones
 git task show <id>                # ids may be abbreviated, like git
@@ -66,6 +67,11 @@ The editor is **only** opened when stdin and stdout are both a terminal, and
 never under `--json`. Scripts, hooks, CI and agents therefore get an empty body
 instead of a process blocked on `vi`. Pass `-b` to set a body non-interactively,
 or `--no-edit` to be explicit about wanting none.
+
+For a long body, use `-F/--body-file <path>` on `add` or `edit` (`-` reads
+stdin) rather than `-b "$(cat file)"`. It needs no shell substitution, so an
+agent whose permissions allow `git task *` can run it without approval.
+Trailing newlines are dropped, as `$(cat file)` would.
 
 ### Scripting
 

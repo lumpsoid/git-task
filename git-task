@@ -109,6 +109,26 @@ def interactive():
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
+def read_body_file(path):
+    """Read a body from PATH, or from stdin when PATH is '-'.
+
+    This is the non-interactive way to pass a long body: `--body "$(cat f)"`
+    needs a shell substitution, which an agent or hook may not be allowed to
+    run. Trailing newlines are dropped, matching what `$(cat f)` would store.
+    """
+    try:
+        if path == "-":
+            text = sys.stdin.read()
+        else:
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+    except OSError as e:
+        die(f"cannot read body file: {e.strerror}: {path}")
+    except UnicodeDecodeError:
+        die(f"body file is not valid UTF-8: {path}")
+    return text.rstrip("\n")
+
+
 def edit_text(initial, header):
     """Collect text in the user's editor. Comment lines are stripped.
 
@@ -508,7 +528,7 @@ def cmd_add(a):
     head = rev(REF)
     tasks = read_tree()
     tid = new_id(tasks)
-    body = a.body
+    body = read_body_file(a.body_file) if a.body_file else a.body
     if body is None and not a.no_edit and not a.json and interactive():
         body = edit_text(
             "",
@@ -606,7 +626,10 @@ def cmd_edit(a):
     if a.title:
         set_field(t, "title", a.title, ts)
         changed.append("title")
-    if a.body is not None:
+    if a.body_file:
+        set_field(t, "body", read_body_file(a.body_file), ts)
+        changed.append("body")
+    elif a.body is not None:
         body = a.body
         if body == EDIT_SENTINEL:
             if a.json or not interactive():
@@ -628,7 +651,7 @@ def cmd_edit(a):
         set_tag(t, tag, True, ts)
         changed.append("tags")
     if not changed:
-        die("nothing to change — pass --title/--body/--status/--tag/--untag")
+        die("nothing to change — pass --title/--body/--body-file/--status/--tag/--untag")
     refresh(t)
     write_tree(tasks, f"task: edit {tid} ({', '.join(dict.fromkeys(changed))})", head)
     if a.json:
@@ -808,7 +831,11 @@ def main():
 
     s = jsonable(sub.add_parser("add", help="add a task"))
     s.add_argument("title")
-    s.add_argument("-b", "--body", help="body text; omit to compose in $EDITOR")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("-b", "--body", help="body text; omit to compose in $EDITOR")
+    g.add_argument(
+        "-F", "--body-file", metavar="PATH", help="read the body from PATH ('-' = stdin)"
+    )
     s.add_argument("-t", "--tag", action="append")
     s.add_argument(
         "--no-edit", action="store_true", help="skip the editor, leave body empty"
@@ -841,11 +868,15 @@ def main():
     s = jsonable(sub.add_parser("edit", help="edit a task"))
     s.add_argument("id")
     s.add_argument("--title")
-    s.add_argument(
+    g = s.add_mutually_exclusive_group()
+    g.add_argument(
         "--body",
         nargs="?",
         const=EDIT_SENTINEL,
         help="new body; pass with no value to edit in $EDITOR",
+    )
+    g.add_argument(
+        "-F", "--body-file", metavar="PATH", help="read the new body from PATH ('-' = stdin)"
     )
     s.add_argument("--status", choices=STATUSES)
     s.add_argument("-t", "--tag", action="append")
