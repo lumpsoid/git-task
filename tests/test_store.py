@@ -285,6 +285,20 @@ class CommandTest(RepoTest):
         self.ok("reopen", c)
         self.assertEqual(self.shown(c)["status"], "open")
 
+    def test_log_of_one_task(self):
+        a, b = self.add("a"), self.add("b")
+        self.ok("done", a)
+        self.ok("rm", a)
+        subjects = lambda *args: [
+            ln.split(" ", 2)[2] for ln in self.ok("log", *args, cwd=self.sub).splitlines()
+        ]
+        self.assertEqual(
+            subjects(a[:5]), [f"task: remove {a} a", f"task: done {a} a", f"task: add {a} a"]
+        )
+        self.assertEqual(subjects(a, "-n", "1"), [f"task: remove {a} a"])
+        self.assertEqual(len(subjects()), 4)
+        self.assertEqual(self.task("log", "zzz").returncode, 1)
+
     def test_list_filters_combine(self):
         def add(title, body, *tags):
             args = [x for t in tags for x in ("-t", t)]

@@ -31,7 +31,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Callable, NamedTuple, Optional
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 SCHEMA = 2
 
 REF = "refs/tasks/index"
@@ -1145,7 +1145,10 @@ def cmd_log(a):
     if rev(REF) is None:
         print(dim("no task history yet"))
         return
-    print(git("log", f"-n{a.n}", "--format=%h %ad %s", "--date=short", REF), end="")
+    only = []
+    if a.id:
+        only = ["--", f":(top){resolve(load().tasks, a.id, allow_deleted=True)}.json"]
+    print(git("log", f"-n{a.n}", "--format=%h %ad %s", "--date=short", REF, *only), end="")
 
 
 def cmd_gc(a):
@@ -1421,7 +1424,8 @@ def main():
     s.add_argument("id")
     s.set_defaults(fn=cmd_undo)
 
-    s = sub.add_parser("log", help="task history")
+    s = sub.add_parser("log", help="history of all tasks, or of one")
+    s.add_argument("id", nargs="?")
     s.add_argument("-n", type=int, default=20)
     s.set_defaults(fn=cmd_log)
 

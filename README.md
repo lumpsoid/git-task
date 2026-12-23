@@ -46,7 +46,7 @@ git task edit <id> --replace "[ ] x" "[x] x"     # change one place in it
 git task rm <id>                  # tombstoned, not erased
 git task restore <id>
 git task undo <id>                # undo its last change; repeat to go further back
-git task log                      # who changed what, when
+git task log [<id>]               # what changed, when; of one task or all
 git task gc --older-than 90       # purge old tombstones
 git task status                   # what is not synced yet; no network
 git task sync                     # fetch, merge, push

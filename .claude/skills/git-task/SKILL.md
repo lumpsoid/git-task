@@ -51,6 +51,7 @@ git task restore <id>
 git task undo <id>            # undo its last change; repeat to go further back
 
 git task log                  # change history
+git task log <id>             # of one task
 git task status               # what is not synced; no network, safe to run
 git task sync                 # fetch + merge + push
 git task gc --older-than 90 --dry-run
