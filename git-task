@@ -1479,10 +1479,138 @@ def cmd_sync(a):
         print(f"{green('pushed')} to {remote}")
 
 
+# -------------------------------------------------------------- completion --
+
+# git's own completion calls _git_task for `git task <TAB>`, with the words in
+# $words and the position of "task" in $__git_cmd_idx. Everything that depends
+# on the commands or the tasks is asked of `git task complete`.
+BASH_COMPLETION = r"""# bash completion for git task; needs git's own completion.
+# In ~/.bashrc:  eval "$(git task completion bash)"
+_git_task ()
+{
+	local value hint line kept="" width=0 at=${__git_cmd_idx:-1}
+	local -a values=() hints=()
+	# readline replaces only what follows the last colon
+	if [[ $COMP_WORDBREAKS == *:* && $cur == *:* ]]; then
+		kept=${cur%"${cur##*:}"}
+	fi
+	while IFS=$'\t' read -r value hint; do
+		printf -v value %q "$value"
+		values+=("${value#"$kept"}")
+		hints+=("$hint")
+		(( ${#value} > width )) && width=${#value}
+	done < <(__git task complete -- "${words[@]:at+1:cword-at}" 2>/dev/null)
+
+	COMPREPLY=()
+	if (( ${#values[@]} == 1 )); then
+		COMPREPLY=("${values[0]} ")
+		return
+	fi
+	local i
+	for i in "${!values[@]}"; do
+		# 37 and 42 insert the candidates themselves, so no hints there
+		if [[ ${COMP_TYPE-} == 37 || ${COMP_TYPE-} == 42 ]]; then
+			COMPREPLY+=("${values[i]} ")
+		else
+			printf -v line "%-${width}s  %s" "${values[i]}" "${hints[i]}"
+			COMPREPLY+=("${line:0:${COLUMNS:-80}-2}")
+		fi
+	done
+}
+"""
+
+COMPLETIONS = {"bash": BASH_COMPLETION}
+
+
+def completable(command, tasks):
+    """(id, title) of the tasks it makes sense to give to a command."""
+    target = next((s for s, spec in STATUSES.items() if spec.verb == command), None)
+
+    def fits(t):
+        if is_deleted(t):
+            return command == "restore"
+        if command == "restore":
+            return False
+        # a done task is reopened, never started
+        return target is None or (
+            t.get("status") != target and (target == "open" or unfinished(t))
+        )
+
+    rows = [(tid, t) for tid, t in tasks.items() if fits(t)]
+    rows.sort(key=list_order)
+    return [(tid, t.get("title", "")) for tid, t in rows]
+
+
+def argument_values(command, action):
+    """(value, hint) for one argument; empty where the shell knows better."""
+    if action.choices:
+        return [(x, "") for x in action.choices]
+    if action.dest in ("id", "after", "not_after"):
+        return completable(command, read_store().tasks)
+    if action.dest in ("tag", "untag"):
+        used = {x for t in read_store().tasks.values() if not is_deleted(t) for x in t["tags"]}
+        return [(x, "") for x in sorted(used)]
+    if action.dest == "remote":
+        return [(x, "") for x in git("remote").split()]
+    return []
+
+
+def candidates(parser, words):
+    """(value, hint) pairs for the last of `words`, the ones after `git task`.
+
+    The parser is the only description of the command line, so a new command
+    or option completes without being listed again here.
+    """
+    if not words:
+        return []
+    *before, current = words
+    commands = next(x for x in parser._actions if isinstance(x, argparse._SubParsersAction))
+    if not before:
+        found = [(x.dest, x.help) for x in commands._choices_actions
+                 if x.help != argparse.SUPPRESS]
+    elif before[0] not in commands.choices:
+        found = []
+    else:
+        command = before[0]
+        sub = commands.choices[command]
+        options = sub._option_string_actions
+        positionals = [x for x in sub._actions if not x.option_strings]
+        option, missing, given = None, 0, 0
+        for word in before[1:]:
+            if missing:
+                missing -= 1
+            elif word in options:
+                option = options[word]
+                missing = {None: 1, "?": 0}.get(option.nargs, option.nargs)
+            elif not word.startswith("-"):
+                given += 1
+        if missing:
+            found = argument_values(command, option)
+        elif current.startswith("-"):
+            found = [(name, x.help or "") for name, x in options.items()]
+        elif given < len(positionals):
+            found = argument_values(command, positionals[given])
+        elif positionals and positionals[-1].nargs == "*":
+            found = argument_values(command, positionals[-1])
+        else:
+            found = []
+    return [(value, hint) for value, hint in found if value.startswith(current)]
+
+
+def cmd_completion(a):
+    print(COMPLETIONS[a.shell], end="")
+
+
+def cmd_complete(a):
+    """Answer the completion script: one "value<TAB>hint" line per candidate."""
+    for value, hint in candidates(build_parser(), a.words):
+        print(f"{value}\t{hint}")
+
+
 # -------------------------------------------------------------------- main --
 
 
-def main():
+def build_parser():
     p = argparse.ArgumentParser(
         prog="git task",
         description="tasks stored as native git objects (refs/tasks/index)",
@@ -1633,7 +1761,19 @@ def main():
     s.add_argument("theirs")
     s.set_defaults(fn=cmd_merge_driver)
 
-    a = p.parse_args()
+    s = sub.add_parser("completion", help="print the completion script for a shell")
+    s.add_argument("shell", choices=COMPLETIONS)
+    s.set_defaults(fn=cmd_completion)
+
+    s = sub.add_parser("complete", help=argparse.SUPPRESS)
+    s.add_argument("words", nargs="*")
+    s.set_defaults(fn=cmd_complete)
+
+    return p
+
+
+def main():
+    a = build_parser().parse_args()
     sys.exit(a.fn(a) or 0)
 
 

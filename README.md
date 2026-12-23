@@ -118,6 +118,17 @@ of the tasks to print, done or not. `--no-body` leaves only the titles. It write
 where the file goes is up to you. Bodies are quoted, so that their headings and
 code fences stay inside their task.
 
+### Completion
+
+For bash, with git's own completion loaded, add this to `~/.bashrc`:
+
+```sh
+eval "$(git task completion bash)"
+```
+
+`git task` then completes commands, options, tags and task ids, with the titles
+next to the ids. Other shells are not supported yet.
+
 ### Scripting
 
 Add `--json` to `list`, `show`, `add`, `edit`, `start`, `done`, `reopen`, `rm`,

@@ -6,9 +6,11 @@ Run: python3 -m unittest discover tests
 import json
 import os
 import pty
+import shutil
 import subprocess
 import sys
 import unittest
+from pathlib import Path
 
 from support import SCRIPT, RepoTest, load_module
 
@@ -416,6 +418,70 @@ class DependencyTest(RepoTest):
                          ["### second", "### first"])
         self.assertEqual(self.task("export", self.a, "-t", "x").returncode, 2)
         self.assertEqual(self.task("export", "zzz").returncode, 1)
+
+
+GIT_COMPLETION = Path("/usr/share/bash-completion/completions/git")
+
+
+class CompletionTest(RepoTest):
+    def values(self, *words):
+        out = self.ok("complete", "--", *words)
+        return [ln.split("\t")[0] for ln in out.splitlines()]
+
+    def test_what_is_offered_where(self):
+        todo, done, gone = self.add("todo"), self.add("done"), self.add("gone")
+        self.ok("edit", todo, "-t", "area:cli")
+        self.ok("done", done)
+        self.ok("rm", gone)
+        for words, want in (
+            (("sho",), ["show"]),
+            (("merge",), []),  # hidden commands stay hidden
+            (("start", ""), [todo]),
+            (("reopen", ""), [done]),
+            (("restore", ""), [gone]),
+            (("show", todo[:5]), [todo]),
+            (("show", todo, ""), []),
+            (("edit", todo, "--after", ""), [todo, done]),
+            (("edit", "--replace", "a", "b", ""), [todo, done]),
+            (("edit", "--replace", "a", ""), []),
+            (("list", "-t", ""), ["area:cli"]),
+            (("export", todo, ""), [todo, done]),
+            (("list", "--st"), ["--status", "--startable"]),
+            (("list", "-s", "do"), ["doing", "done"]),
+            (("completion", ""), ["bash"]),
+            (("nonsense", ""), []),
+        ):
+            self.assertEqual(self.values(*words), want, words)
+
+    @unittest.skipUnless(shutil.which("bash") and GIT_COMPLETION.exists(), "no git completion")
+    def test_through_the_completion_of_git(self):
+        one = self.add("fix the parser")
+        self.ok("edit", one, "-t", "area:cli")
+        bin_dir = self.repo / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "git-task").symlink_to(SCRIPT)
+
+        def complete(line, comp_type=9):
+            code = (
+                'source "$1"; eval "$(git task completion bash)"\n'
+                "COMP_LINE=$2 COMP_POINT=${#2} COMP_TYPE=$3 COLUMNS=80\n"
+                "COMP_WORDS=($2); [[ $2 == *' ' ]] && COMP_WORDS+=('')\n"
+                "COMP_CWORD=$((${#COMP_WORDS[@]} - 1))\n"
+                "__git_wrap__git_main; printf '%s\\n' \"${COMPREPLY[@]}\""
+            )
+            p = subprocess.run(
+                ["bash", "-c", code, "bash", str(GIT_COMPLETION), line, str(comp_type)],
+                cwd=self.repo, capture_output=True, text=True,
+                env={**self._env, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+            )
+            return p.stdout.splitlines()
+
+        self.assertEqual(complete("git task show "), [f"{one} "])
+        self.assertEqual(complete(f"git -C {self.sub} task show "), [f"{one} "])
+        two = self.add("write docs")
+        self.assertEqual(
+            complete("git task show "), [f"{one}  fix the parser", f"{two}  write docs"])
+        self.assertEqual(complete("git task show ", 37), [f"{one} ", f"{two} "])
 
 
 class SyncTest(RepoTest):
