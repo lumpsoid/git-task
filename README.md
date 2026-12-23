@@ -38,9 +38,10 @@ git task add "title" --no-edit    # or skip the body entirely
 git task list                     # open + doing; -a all, --deleted tombstones
 git task show <id>                # ids may be abbreviated, like git
 git task start|done|reopen <id>
-git task edit <id> --title … --status … -t tag -u tag
+git task edit <id> --title … --body … -t tag -u tag
 git task rm <id>                  # tombstoned, not erased
 git task restore <id>
+git task undo <id>                # undo its last change; repeat to go further back
 git task log                      # who changed what, when
 git task gc --older-than 90       # purge old tombstones
 git task sync                     # fetch, merge, push
@@ -53,8 +54,10 @@ a nonexistent man page. That is git's dispatch behaviour, not a bug here.
 
 `git task add` with no `-b` opens an editor to compose the body, and
 `git task edit <id> --body` with no value opens it prefilled with the current
-text. Lines starting with `#` are stripped; saving an empty file leaves the body
-blank. A non-zero exit from the editor aborts without writing anything.
+text. Everything from the `>8` line down is ignored, so `#` lines in the body are
+kept; saving an empty file leaves the body blank. A non-zero exit from the
+editor aborts without writing anything. If the text cannot be saved, it stays in
+`.git/TASK_EDITMSG.*` and the error says where.
 
 Which editor is not a setting of its own — it comes from `git var GIT_EDITOR`,
 the same resolution `git commit` uses:
@@ -75,8 +78,8 @@ Trailing newlines are dropped, as `$(cat file)` would.
 
 ### Scripting
 
-Add `--json` to `list`, `show`, `add`, `edit`, `start`, `done`, `reopen`, `rm`
-or `restore` to get machine-readable output instead of the terminal view:
+Add `--json` to `list`, `show`, `add`, `edit`, `start`, `done`, `reopen`, `rm`,
+`restore` or `undo` to get machine-readable output instead of the terminal view:
 
 ```sh
 $ git task add "fix the parser" -t bug --json
@@ -91,7 +94,8 @@ $ git task add "fix the parser" -t bug --json
 merge bookkeeping is deliberately omitted; the only part callers need,
 whether the task is tombstoned, is exposed as the `deleted` boolean. Status
 filters still apply, so pass `-a` if you want done tasks. On error, stdout stays
-empty, the message goes to stderr, and the exit code is 1.
+empty, the message goes to stderr, and the exit code is 1
+(2 for bad arguments, such as an empty or multi-line title).
 
 ## How it works
 
@@ -127,7 +131,14 @@ caught instead of clobbering.
 **Writes never lose a task.** Before committing, a write checks that every task
 in the tree it replaces is still there. Deletion is a tombstone, and only
 `gc` may purge one. A write that would drop a task is refused, so a bug in
-how the store is read cannot wipe it.
+how the store is read cannot wipe it. A task blob that cannot be read (corrupt,
+or written by a newer git-task) is carried along untouched with a warning, and
+`sync` stops rather than merge it.
+
+**Undo is a new change.** `git task undo <id>` writes the task's previous
+content with fresh timestamps, so it wins merges like any other edit. Its commit
+names the one it undid, which is how repeated undos keep walking back. There is
+no redo.
 
 Tests: `python3 -m unittest discover tests`.
 
@@ -154,8 +165,9 @@ stays readable and greppable.
 
 What the properties buy you:
 
-- **No merge base needed.** Merging is a pure function of the two states, so it
-  works even across unrelated histories.
+- **No merge base needed.** The result is a pure function of the two states, so
+  it works even across unrelated histories. `sync` looks at the merge base only
+  to tell a real conflict from a one-sided edit when it reports.
 - **Sync order does not matter.** Any order in which machines exchange state
   reaches the same result.
 - **Editing different fields of the same task no longer loses work.** One
@@ -191,10 +203,12 @@ field-by-field instead of producing conflict markers.
 Known, and real:
 
 - **The same field edited on both machines is still last-write-wins.** Per-field
-  merge shrinks the conflict window; it does not remove it. The discarded value
-  is reported in both directions (`took title from remote` /
-  `kept local title — remote had a different value, discarded`), but it is gone.
-- **Timestamp tie-breaks trust local clocks.** Skewed clocks resolve wrongly.
+  merge shrinks the conflict window; it does not remove it. Sync reports each
+  one (`changed on both sides: discarded local title — see: git show …`), and
+  that command prints the task as the losing side had it.
+- **Merges trust local clocks.** When two machines edit the same field, a skewed
+  clock can pick the wrong one. A change always outranks what the task already
+  carries, so a stamp from the future cannot block later edits.
 - **`git task gc` can resurrect tasks.** Purging a tombstone that another clone
   has not seen yet means that clone reintroduces the task on its next sync.
   Default is 90 days for that reason.

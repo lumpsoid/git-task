@@ -1,71 +1,16 @@
-"""Store integrity: no write may silently drop a task.
+"""Store integrity: no write may silently drop a task or what the user typed.
 
 Run: python3 -m unittest discover tests
 """
 
-import importlib.machinery
-import importlib.util
 import json
 import os
+import pty
 import subprocess
 import sys
-import tempfile
 import unittest
-from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parent.parent / "git-task"
-
-
-def load_module():
-    loader = importlib.machinery.SourceFileLoader("git_task", str(SCRIPT))
-    spec = importlib.util.spec_from_loader("git_task", loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
-
-
-class RepoTest(unittest.TestCase):
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.repo = Path(self._tmp.name)
-        self.sub = self.repo / "sub" / "deeper"
-        self.sub.mkdir(parents=True)
-        env = {
-            "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
-            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
-            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-        }
-        self._env = {**os.environ, **env}
-        self._old_env = os.environ.copy()
-        os.environ.update(env)
-        self.git("init", "-q")
-        self.git("commit", "-q", "--allow-empty", "-m", "init")
-
-    def tearDown(self):
-        os.environ.clear()
-        os.environ.update(self._old_env)
-        self._tmp.cleanup()
-
-    def git(self, *args, cwd=None):
-        return subprocess.run(
-            ["git", *args], cwd=cwd or self.repo, env=self._env,
-            capture_output=True, text=True, check=True,
-        ).stdout
-
-    def task(self, *args, cwd=None):
-        return subprocess.run(
-            [sys.executable, str(SCRIPT), *args], cwd=cwd or self.repo,
-            env=self._env, capture_output=True, text=True,
-        )
-
-    def add(self, title, cwd=None):
-        p = self.task("add", title, "--json", cwd=cwd)
-        self.assertEqual(p.returncode, 0, p.stderr)
-        return json.loads(p.stdout)["id"]
-
-    def stored_ids(self):
-        names = self.git("ls-tree", "--full-tree", "--name-only", "refs/tasks/index")
-        return {n[:-5] for n in names.split()}
+from support import SCRIPT, RepoTest, load_module
 
 
 class StoreTest(RepoTest):
@@ -87,10 +32,10 @@ class StoreTest(RepoTest):
         cwd = os.getcwd()
         os.chdir(self.repo)
         try:
-            tasks = mod.read_tree()
-            del tasks[lose]
+            store = mod.read_store()
+            del store.tasks[lose]
             with self.assertRaises(SystemExit):
-                mod.write_tree(tasks, "drop one", head)
+                mod.write_store(store, store.tasks, "drop one")
         finally:
             os.chdir(cwd)
         self.assertEqual(self.git("rev-parse", "refs/tasks/index").strip(), head)
@@ -141,6 +86,202 @@ class BodyFileTest(RepoTest):
         (self.repo / "b").write_text("x")
         p = self.task("add", "t", "-b", "y", "-F", "b")
         self.assertNotEqual(p.returncode, 0)
+
+
+class UnreadableTest(RepoTest):
+    def test_local_write_carries_an_unreadable_blob_through(self):
+        first = self.add("first")
+        blob = self.put_raw("badbad", "{")
+        p = self.task("add", "second", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("badbad", p.stderr)
+        self.assertEqual(self.stored_ids(), {first, "badbad", json.loads(p.stdout)["id"]})
+        self.assertEqual(self.git("rev-parse", "refs/tasks/index:badbad.json").strip(), blob)
+
+    def test_newer_schema_is_neither_shown_nor_rewritten(self):
+        self.add("first")
+        blob = self.put_raw("aaaaaa", '{"title": "x", "_meta": {"v": 3}}')
+        self.assertNotIn("aaaaaa", self.ok("list", "-a"))
+        self.add("second")
+        self.assertEqual(self.git("rev-parse", "refs/tasks/index:aaaaaa.json").strip(), blob)
+
+    def test_merge_driver_refuses_corrupt_ours(self):
+        ours, theirs = self.repo / "ours", self.repo / "theirs"
+        ours.write_text("{corrupt")
+        theirs.write_text('{"id": "a", "title": "t"}')
+        p = self.task("merge-driver", str(ours), str(ours), str(theirs))
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(ours.read_text(), "{corrupt")
+
+
+class EditorTest(RepoTest):
+    def edit_in_tty(self, script, *args):
+        """Run a command at a terminal, with `script` as the user's editor."""
+        editor = self.repo / "editor.sh"
+        editor.write_text(f"#!/bin/sh\n{script}\n")
+        editor.chmod(0o755)
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(self.repo)
+            env = {**self._env, "GIT_EDITOR": str(editor)}
+            os.execve(sys.executable, [sys.executable, str(SCRIPT), *args], env)
+        out = b""
+        try:
+            while True:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                out += chunk
+        except OSError:  # Linux reports the closed terminal this way
+            pass
+        os.close(fd)
+        return os.waitpid(pid, 0)[1], out.decode()
+
+    def kept(self):
+        return [p.read_text() for p in (self.repo / ".git").glob("TASK_EDITMSG.*")]
+
+    def test_saving_unchanged_keeps_the_whole_body(self):
+        body = "  indented\n# Heading\ntext\n#123 ref"
+        tid = json.loads(self.ok("add", "t", "-b", body, "--json"))["id"]
+        rc, out = self.edit_in_tty("true", "edit", tid, "--body")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.shown(tid)["body"], body)
+        self.assertEqual(self.kept(), [])
+
+    def test_empty_file_means_no_body(self):
+        rc, out = self.edit_in_tty("true", "add", "t")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(self.ok("list", "--json"))[0]["body"], "")
+
+    def test_a_write_while_the_editor_is_open_does_not_reject_the_text(self):
+        tid = self.add("t")
+        other = f"{sys.executable} {SCRIPT} add other --no-edit >/dev/null"
+        for args in (("add", "mine"), ("edit", tid, "--body")):
+            rc, out = self.edit_in_tty(f"echo prose > \"$1\"\n{other}", *args)
+            self.assertEqual(rc, 0, out)
+        self.assertEqual(self.shown(tid)["body"], "prose")
+        titles = sorted(t["title"] for t in json.loads(self.ok("list", "--json")))
+        self.assertEqual(titles, ["mine", "other", "other", "t"])
+
+    def test_text_is_kept_when_the_body_changed_meanwhile(self):
+        tid = self.add("t")
+        other = f"{sys.executable} {SCRIPT} edit {tid} --body theirs >/dev/null"
+        rc, out = self.edit_in_tty(f"echo mine > \"$1\"\n{other}", "edit", tid, "--body")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("TASK_EDITMSG.", out)
+        self.assertEqual(self.kept(), ["mine\n"])
+        self.assertEqual(self.shown(tid)["body"], "theirs")
+
+    def test_failing_editor_writes_nothing_and_leaves_no_litter(self):
+        rc, _ = self.edit_in_tty("exit 1", "add", "t")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(self.kept(), [])
+        self.assertEqual(json.loads(self.ok("list", "--json")), [])
+
+
+class CommandTest(RepoTest):
+    def test_bad_titles_are_refused(self):
+        tid = self.add("t")
+        for title in ("", "  ", "a\nb"):
+            self.assertNotEqual(self.task("add", title, "--no-edit").returncode, 0)
+            self.assertNotEqual(self.task("edit", tid, "--title", title).returncode, 0)
+        self.assertEqual(self.shown(tid)["title"], "t")
+
+    def test_status_commands_and_default_list(self):
+        a, b, c = self.add("a"), self.add("b"), self.add("c")
+        self.ok("start", b)
+        self.ok("done", c)
+        self.assertEqual([t["id"] for t in json.loads(self.ok("list", "--json"))], [b, a])
+        self.ok("reopen", c)
+        self.assertEqual(self.shown(c)["status"], "open")
+
+    def test_undo_walks_back_through_every_change(self):
+        tid = self.add("one")
+        self.ok("edit", tid, "--title", "two", "-t", "x")
+        self.ok("done", tid)
+        self.add("unrelated")
+        self.ok("rm", tid)
+        see = lambda: tuple(self.shown(tid)[k] for k in ("title", "status", "tags", "deleted"))
+        for want in (
+            ("two", "done", ["x"], False),
+            ("two", "open", ["x"], False),
+            ("one", "open", [], False),
+            ("one", "open", [], True),  # undoing the add
+        ):
+            self.ok("undo", tid)
+            self.assertEqual(see(), want)
+        self.assertNotEqual(self.task("undo", tid).returncode, 0)
+
+    def test_undo_after_an_undo_and_a_new_edit(self):
+        tid = self.add("one")
+        self.ok("edit", tid, "--title", "two")
+        self.ok("undo", tid)
+        self.ok("edit", tid, "--title", "three")
+        self.ok("edit", tid, "--title", "three")  # moves timestamps only
+        self.ok("undo", tid)
+        self.assertEqual(self.shown(tid)["title"], "one")
+        self.ok("undo", tid)
+        self.assertTrue(self.shown(tid)["deleted"])
+
+
+class SyncTest(RepoTest):
+    def setUp(self):
+        super().setUp()
+        self.git("init", "-q", "--bare", "hub.git")
+        self.a, self.b = self.repo / "a", self.repo / "b"
+        for clone in (self.a, self.b):
+            self.git("init", "-q", str(clone))
+            self.git("remote", "add", "origin", str(self.repo / "hub.git"), cwd=clone)
+        self.x, self.y = self.add("X", cwd=self.a), self.add("Y", cwd=self.a)
+        self.ok("sync", cwd=self.a)
+        self.ok("sync", cwd=self.b)
+
+    def test_one_sided_edits_are_not_conflicts(self):
+        self.ok("edit", self.x, "--title", "X2", cwd=self.a)
+        self.ok("edit", self.y, "--title", "Y2", cwd=self.b)
+        self.ok("sync", cwd=self.a)
+        out = self.ok("sync", cwd=self.b)
+        self.assertIn(f"{self.x} took title from remote", out)
+        self.assertNotIn("discarded", out)
+        self.assertEqual(self.shown(self.x, cwd=self.b)["title"], "X2")
+        self.assertEqual(self.shown(self.y, cwd=self.b)["title"], "Y2")
+
+    def test_a_conflict_names_the_loser_and_where_it_is(self):
+        for first, second, side in ((self.b, self.a, "local"), (self.a, self.b, "remote")):
+            self.ok("sync", cwd=self.a)
+            self.ok("edit", self.x, "--title", f"lost {side}", cwd=first)
+            self.ok("edit", self.x, "--title", f"won {side}", cwd=second)
+            self.ok("sync", cwd=self.a)
+            out = self.ok("sync", cwd=self.b)
+            line = next(ln for ln in out.splitlines() if "both sides" in ln)
+            self.assertIn(f"discarded {side} title", line)
+            blob = self.git("show", line.split("git show ")[1], cwd=self.b)
+            self.assertEqual(json.loads(blob)["title"], f"lost {side}")
+
+    def test_sync_stops_on_an_unreadable_remote_task(self):
+        self.put_raw("badbad", "{", cwd=self.a)
+        self.ok("sync", cwd=self.a)
+        self.add("other", cwd=self.b)
+        before = self.git("rev-parse", "refs/tasks/index", cwd=self.b)
+        p = self.task("sync", cwd=self.b)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("badbad", p.stderr)
+        self.assertEqual(self.git("rev-parse", "refs/tasks/index", cwd=self.b), before)
+        self.assertIn("badbad", self.git("ls-tree", "refs/tasks/index", cwd=self.repo / "hub.git"))
+
+    def test_pushed_is_only_said_when_something_was(self):
+        self.assertNotIn("pushed", self.ok("sync", cwd=self.b))
+        self.add("new", cwd=self.b)
+        self.assertIn("pushed", self.ok("sync", cwd=self.b))
+
+    def test_undo_of_a_synced_change_reaches_the_other_clone(self):
+        self.ok("done", self.x, cwd=self.a)
+        self.ok("sync", cwd=self.a)
+        self.ok("sync", cwd=self.b)
+        self.ok("undo", self.x, cwd=self.b)
+        self.ok("sync", cwd=self.b)
+        self.ok("sync", cwd=self.a)
+        self.assertEqual(self.shown(self.x, cwd=self.a)["status"], "open")
 
 
 if __name__ == "__main__":

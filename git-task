@@ -22,17 +22,18 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from typing import Callable, NamedTuple, Optional
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 SCHEMA = 2
 
 REF = "refs/tasks/index"
 FETCH_SPEC = "+refs/tasks/*:refs/remotes/{remote}/tasks/*"
 
-STATUSES = ("open", "doing", "done")
-GLYPH = {"open": "○", "doing": "◐", "done": "●"}
 FIELDS = ("title", "status", "body")
 EPOCH = "0000-00-00T00:00:00+00:00"
 
@@ -109,6 +110,11 @@ def interactive():
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
+def read_text(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
 def read_body_file(path):
     """Read a body from PATH, or from stdin when PATH is '-'.
 
@@ -120,8 +126,7 @@ def read_body_file(path):
         if path == "-":
             text = sys.stdin.read()
         else:
-            with open(path, encoding="utf-8") as f:
-                text = f.read()
+            text = read_text(path)
     except OSError as e:
         die(f"cannot read body file: {e.strerror}: {path}")
     except UnicodeDecodeError:
@@ -129,8 +134,27 @@ def read_body_file(path):
     return text.rstrip("\n")
 
 
-def edit_text(initial, header):
-    """Collect text in the user's editor. Comment lines are stripped.
+KEPT_TEXT = "TASK_EDITMSG."
+SCISSORS = "# ------------------------ >8 ------------------------"
+
+
+def strip_footer(text):
+    """The text above the scissors line. Cut at the last one, so a body that
+    itself contains a scissors line survives."""
+    lines = text.split("\n")
+    if SCISSORS in lines:
+        last = len(lines) - 1 - lines[::-1].index(SCISSORS)
+        lines = lines[:last]
+    body = "\n".join(lines).rstrip("\n")
+    return body if body.strip() else ""
+
+
+@contextmanager
+def composed(initial, header):
+    """Yield text composed in the user's editor.
+
+    The text is deleted only once the block completes: if saving it fails for
+    any reason, the file stays and the user is told where it is.
 
     The editor is whatever `git var GIT_EDITOR` says, which gives exactly the
     precedence git itself uses — GIT_EDITOR, then core.editor, then VISUAL,
@@ -138,18 +162,33 @@ def edit_text(initial, header):
     same configuration as `git commit` with no separate setting to learn.
     """
     editor = git("var", "GIT_EDITOR").strip() or "vi"
-    path = os.path.join(git("rev-parse", "--absolute-git-dir").strip(), "TASK_EDITMSG")
-    with open(path, "w") as fh:
-        fh.write(initial or "")
-        fh.write("\n" + "".join(f"# {ln}\n" for ln in header.splitlines()))
-    # the sh -c "$editor \"$@\"" form is git's own, so editors configured with
-    # arguments (e.g. `code --wait`) work rather than being treated as a path
-    rc = subprocess.call(["sh", "-c", f'{editor} "$@"', editor, path])
-    if rc != 0:
-        die(f"editor exited with status {rc} — aborting")
-    with open(path) as fh:
-        text = fh.read()
-    return "\n".join(ln for ln in text.splitlines() if not ln.startswith("#")).strip()
+    footer = f"{SCISSORS}\n# Everything from the line above down is ignored.\n"
+    footer += "".join(f"# {ln}\n" for ln in header.splitlines())
+    template = f"{initial}\n{footer}"
+    # a fresh name each time, so text kept from a failed save is never
+    # overwritten by the next edit
+    fd, path = tempfile.mkstemp(
+        prefix=KEPT_TEXT, dir=git("rev-parse", "--absolute-git-dir").strip()
+    )
+    with open(fd, "w", encoding="utf-8") as fh:
+        fh.write(template)
+    try:
+        # the sh -c "$editor \"$@\"" form is git's own, so editors configured
+        # with arguments (e.g. `code --wait`) work rather than being treated as
+        # a path
+        rc = subprocess.call(["sh", "-c", f'{editor} "$@"', editor, path])
+        if rc != 0:
+            die(f"editor exited with status {rc} — aborting")
+        yield strip_footer(read_text(path))
+    except BaseException:
+        with open(path, "rb") as fh:
+            untouched = fh.read() == template.encode("utf-8")
+        if untouched:
+            os.unlink(path)
+        else:
+            warn(f"nothing was saved; your text is kept in {path}")
+        raise
+    os.unlink(path)
 
 
 def default_remote():
@@ -158,6 +197,31 @@ def default_remote():
     if not remotes:
         return None
     return "origin" if "origin" in remotes else remotes[0]
+
+
+# ---------------------------------------------------------------- statuses --
+
+
+class Status(NamedTuple):
+    glyph: str
+    paint: Callable
+    verb: str  # the command that sets it
+    listed: bool  # shown by a plain `git task list`
+
+
+# everything the tool knows about a status, in `list` order
+STATUSES = {
+    "doing": Status("◐", yellow, "start", True),
+    "open": Status("○", str, "reopen", True),
+    "done": Status("●", green, "done", False),
+}
+# a status written by a newer version is still shown
+UNKNOWN_STATUS = Status("?", dim, "", True)
+
+
+def status_rank(status):
+    names = list(STATUSES)
+    return names.index(status) if status in names else len(names)
 
 
 # ------------------------------------------------------------ task records --
@@ -181,13 +245,48 @@ def default_remote():
 #       "deleted": null
 #     }
 #   }
+#
+# Everything in this section is pure: the clock comes in as `now`.
+
+
+class Unreadable(Exception):
+    """A task blob this version cannot interpret. It must never be guessed at,
+    dropped or overwritten."""
+
+
+def parse_title(text):
+    """A title is one non-empty line; `list` and the history depend on it."""
+    title = text.strip()
+    if not title:
+        raise argparse.ArgumentTypeError("a title cannot be empty")
+    if len(title.splitlines()) > 1:
+        raise argparse.ArgumentTypeError("a title must be a single line")
+    return title
+
+
+def parse_task(data):
+    """Bytes of a task blob -> task at the current schema, or Unreadable."""
+    try:
+        t = json.loads(data.decode("utf-8"))
+    except ValueError:  # covers both bad UTF-8 and bad JSON
+        raise Unreadable("not valid JSON") from None
+    if not isinstance(t, dict):
+        raise Unreadable("not a task object")
+    return normalize(t)
+
+
+def dump_task(t):
+    return json.dumps(t, indent=2, sort_keys=True) + "\n"
 
 
 def normalize(t):
     """Bring a task up to schema 2. Schema 1 tasks carry no _meta at all, so
     every field inherits the record-level `updated` stamp."""
     m = t.get("_meta")
-    if isinstance(m, dict) and m.get("v") == SCHEMA:
+    if m is not None:
+        if not isinstance(m, dict) or m.get("v") != SCHEMA:
+            v = m.get("v") if isinstance(m, dict) else None
+            raise Unreadable(f"schema {v!r}, this git-task reads up to {SCHEMA}")
         m.setdefault("fields", {})
         m.setdefault("tags", {})
         m.setdefault("deleted", None)
@@ -213,14 +312,30 @@ def live_stamps(t):
     ]
 
 
+def newest_stamp(t):
+    return max([*live_stamps(t), t["_meta"]["deleted"] or EPOCH])
+
+
+def next_stamp(t, now):
+    """A stamp for a change made at `now` that outranks everything on the task.
+
+    A task may carry a stamp from a machine whose clock runs ahead. A plain
+    `now` would lose to it, and the change would silently not take effect.
+    """
+    newest = newest_stamp(t)
+    if now > newest:
+        return now
+    try:
+        return (datetime.fromisoformat(newest) + timedelta(microseconds=1)).isoformat()
+    except (ValueError, OverflowError):
+        return now
+
+
 def refresh(t):
     """Recompute the derived views from _meta."""
     t["tags"] = sorted(k for k, (_, dead) in t["_meta"]["tags"].items() if not dead)
-    stamps = live_stamps(t)
-    d = t["_meta"]["deleted"]
-    if d:
-        stamps.append(d)
-    t["updated"] = max(stamps) if stamps else t.get("created", EPOCH)
+    newest = newest_stamp(t)
+    t["updated"] = newest if newest != EPOCH else t.get("created", EPOCH)
     return t
 
 
@@ -242,176 +357,289 @@ def is_deleted(t):
     return d >= max(live_stamps(t), default=EPOCH)
 
 
-def new_task(tid, title, body, tags):
-    ts = now()
+def new_task(tid, title, body, tags, now):
     t = {
         "id": tid,
-        "title": title,
-        "status": "open",
-        "body": body or "",
-        "tags": [],
-        "created": ts,
-        "updated": ts,
+        "created": now,
         "_meta": {"v": SCHEMA, "fields": {}, "tags": {}, "deleted": None},
     }
-    for f, v in (("title", title), ("status", "open"), ("body", body or "")):
-        set_field(t, f, v, ts)
-    for tag in tags or []:
-        set_tag(t, tag, False, ts)
+    for f, v in (("title", title), ("status", "open"), ("body", body)):
+        set_field(t, f, v, now)
+    for tag in tags:
+        set_tag(t, tag, False, now)
     return refresh(t)
+
+
+def edit(t, now, fields=None, tag=(), untag=()):
+    """Set fields and add or remove tags, as one change."""
+    ts = next_stamp(t, now)
+    for f, value in (fields or {}).items():
+        set_field(t, f, value, ts)
+    for name in tag:
+        set_tag(t, name, False, ts)
+    for name in untag:
+        set_tag(t, name, True, ts)
+    refresh(t)
+
+
+def delete(t, now):
+    t["_meta"]["deleted"] = next_stamp(t, now)
+    refresh(t)
+
+
+def restore(t, now):
+    # clearing the tombstone is not enough: another machine may still hold it,
+    # so bump a live stamp that will outrank the tombstone when they merge
+    ts = next_stamp(t, now)
+    t["_meta"]["deleted"] = None
+    set_field(t, "status", t.get("status", "open"), ts)
+    refresh(t)
+
+
+def purgeable(t, cutoff):
+    """Whether gc may erase this task: a tombstone set before `cutoff`."""
+    if not is_deleted(t):
+        return False
+    try:
+        return datetime.fromisoformat(t["_meta"]["deleted"]) < cutoff
+    except ValueError:
+        return False
+
+
+def content(t):
+    """What the user sees of a task, without any timestamps."""
+    return {**{f: t.get(f) for f in FIELDS}, "tags": t["tags"], "deleted": is_deleted(t)}
+
+
+def revert(t, old, now):
+    """Make `t` look like `old` again, as a new change that wins merges.
+    `old` is None when the task did not exist yet."""
+    if old is None:
+        delete(t, now)
+        return
+    if is_deleted(t) and not is_deleted(old):
+        restore(t, now)
+    edit(
+        t,
+        now,
+        {f: old.get(f) for f in FIELDS if t.get(f) != old.get(f)},
+        tag=set(old["tags"]) - set(t["tags"]),
+        untag=set(t["tags"]) - set(old["tags"]),
+    )
+    if is_deleted(old):
+        delete(t, now)
 
 
 # ------------------------------------------------------------------- merge --
 
 
-def merge_task(ours, theirs):
-    """State-based CRDT merge of one task. Returns (merged, taken, dropped).
+class Merged(NamedTuple):
+    """One merged task and what the merge did to it, as plain data."""
 
-    `taken` names fields whose value came from `theirs`; `dropped` names fields
-    where ours won but theirs held a different value. Between them they account
-    for every value that does not survive the merge — per-field LWW still has
-    to discard one side when the *same* field moved on both machines, and that
-    is the only lossy case left, so it is reported rather than swallowed.
+    task: dict
+    added: bool = False  # only the remote had it
+    took: tuple = ()  # remote changes applied
+    lost_local: tuple = ()  # changed on both sides, remote won
+    lost_remote: tuple = ()  # changed on both sides, local won
 
-    Commutative, associative and idempotent, so it needs no merge base and the
-    result does not depend on the order machines happen to sync in. Ties are
-    broken on the value itself, which keeps it deterministic when two clocks
-    produce byte-identical timestamps.
+
+def merge_task(ours, theirs, base=None):
+    """State-based CRDT merge of one task.
+
+    Commutative, associative and idempotent, so the result never depends on
+    `base` or on the order machines happen to sync in. Ties are broken on the
+    value itself, which keeps it deterministic when two clocks produce
+    byte-identical timestamps.
+
+    Per-field LWW still has to discard one side when the *same* field moved on
+    both machines. `base`, the last common state, only serves to report that:
+    without it an old value is indistinguishable from a competing edit, so
+    every difference is reported as a conflict.
     """
-    if ours is None and theirs is None:
-        return None, [], []
     if ours is None:
-        return refresh(normalize(copy.deepcopy(theirs))), ["*"], []
+        return Merged(refresh(normalize(copy.deepcopy(theirs))), added=True)
     if theirs is None:
-        return refresh(normalize(copy.deepcopy(ours))), [], []
+        return Merged(refresh(normalize(copy.deepcopy(ours))))
 
     a = normalize(copy.deepcopy(ours))
     b = normalize(copy.deepcopy(theirs))
+    o = normalize(copy.deepcopy(base)) if base is not None else None
     out = copy.deepcopy(a)
-    taken, dropped = [], []
+    took, lost_local, lost_remote = [], [], []
+
+    def note(name, stamp_of, remote_won):
+        """File a differing value under what happened to it."""
+        both = o is None or stamp_of(o) not in (stamp_of(a), stamp_of(b))
+        if both:
+            (lost_local if remote_won else lost_remote).append(name)
+        if remote_won:
+            took.append(name)
 
     # scalar fields: highest (timestamp, value) wins
     for f in FIELDS:
         av, bv = a.get(f), b.get(f)
         ats, bts = field_ts(a, f), field_ts(b, f)
-        if (bts, str(bv)) > (ats, str(av)):
+        remote_won = (bts, str(bv)) > (ats, str(av))
+        if remote_won:
             set_field(out, f, bv, bts)
-            taken.append(f)
-        elif av != bv and bts != EPOCH:
-            dropped.append(f)
+        if av != bv:
+            note(f, lambda t, f=f: field_ts(t, f), remote_won)
 
     # tags: per-tag LWW with tombstones, so concurrent adds of *different*
     # tags both survive. On an exact timestamp tie, present beats absent.
-    for tag in set(a["_meta"]["tags"]) | set(b["_meta"]["tags"]):
-        ea, eb = a["_meta"]["tags"].get(tag), b["_meta"]["tags"].get(tag)
-        if ea is None:
-            out["_meta"]["tags"][tag] = list(eb)
-            taken.append("tags")
-        elif eb is None:
-            out["_meta"]["tags"][tag] = list(ea)
-        else:
-            ats, adead = ea
-            bts, bdead = eb
-            if bts > ats or (bts == ats and adead and not bdead):
-                out["_meta"]["tags"][tag] = list(eb)
-                if ea != eb:
-                    taken.append("tags")
-            else:
-                out["_meta"]["tags"][tag] = list(ea)
+    atags, btags = a["_meta"]["tags"], b["_meta"]["tags"]
+    absent = [EPOCH, True]
+    for tag in sorted(set(atags) | set(btags)):
+        ats, adead = atags.get(tag, absent)
+        bts, bdead = btags.get(tag, absent)
+        remote_won = tag not in atags or (
+            tag in btags and (bts, not bdead) > (ats, not adead)
+        )
+        if remote_won:
+            set_tag(out, tag, bdead, bts)
+        if adead != bdead:
+            note(
+                f"tag {tag}",
+                lambda t, tag=tag: t["_meta"]["tags"].get(tag, absent)[0],
+                remote_won,
+            )
 
     out["created"] = min(
         a.get("created") or EPOCH, b.get("created") or EPOCH
     )  # earliest creation wins
     da, db = a["_meta"]["deleted"], b["_meta"]["deleted"]
     out["_meta"]["deleted"] = max(filter(None, (da, db)), default=None)
-    if db and db != da:
-        taken.append("deleted")
 
-    return refresh(out), sorted(set(taken)), sorted(set(dropped))
+    # deletion competes with the edits on the other side as a whole
+    if is_deleted(a) != is_deleted(b):
+        gone = is_deleted(out)
+        remote_won = gone == is_deleted(b)
+        if remote_won:
+            took.append("deletion" if gone else "restore")
+        dead, live = (a, b) if is_deleted(a) else (b, a)
+        both = o is None or (
+            dead["_meta"]["deleted"] != o["_meta"]["deleted"]
+            and max(live_stamps(live)) != max(live_stamps(o))
+        )
+        if both:
+            lost = "edits" if gone else "deletion"
+            (lost_local if remote_won else lost_remote).append(lost)
+
+    return Merged(
+        refresh(out), False, tuple(took), tuple(lost_local), tuple(lost_remote)
+    )
 
 
-def merge_trees(ours, theirs):
-    """Merge two whole task sets. No merge base required."""
-    merged, notes = {}, []
-    for tid in set(ours) | set(theirs):
-        a, b = ours.get(tid), theirs.get(tid)
-        m, taken, dropped = merge_task(a, b)
-        if m is None:
-            continue
-        merged[tid] = m
-        if a is None:
-            notes.append(f"  {tid} added remotely")
-            continue
-        if b is None or taken == ["*"]:
-            continue
-        if taken:
-            notes.append(f"  {cyan(tid)} took {', '.join(taken)} from remote")
-        if dropped:
-            notes.append(
-                f"  {yellow(tid)} kept local {', '.join(dropped)} — "
-                f"remote had a different value, discarded"
-            )
-    return merged, notes
+def merge_trees(ours, theirs, base):
+    """Merge two whole task sets into {id: Merged}. `base` is only for reporting."""
+    return {
+        tid: merge_task(ours.get(tid), theirs.get(tid), base.get(tid))
+        for tid in sorted(set(ours) | set(theirs))
+    }
 
 
 # ------------------------------------------------------------------- store --
 
 
-def read_tree(ref=REF):
-    sha = rev(ref)
-    if sha is None:
-        return {}
-    tasks = {}
+class Store(NamedTuple):
+    """The task tree as it was at one commit."""
+
+    commit: Optional[str]
+    blobs: dict  # id -> (blob sha, bytes), as stored
+    tasks: dict  # id -> task
+    unreadable: dict  # id -> why; carried through writes untouched
+
+
+def read_blobs(shas):
+    """Contents of many blobs from one git process."""
+    p = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        input="".join(s + "\n" for s in shas).encode(),
+        capture_output=True,
+    )
+    if p.returncode != 0:
+        die(p.stderr.decode(errors="replace").strip() or "git cat-file failed")
+    out, pos, blobs = p.stdout, 0, []
+    for sha in shas:
+        end = out.index(b"\n", pos)
+        header = out[pos:end].split()
+        if len(header) != 3:
+            die(f"task object {sha} is missing — the repository is damaged")
+        start, size = end + 1, int(header[2])
+        blobs.append(out[start : start + size])
+        pos = start + size + 1  # git ends each blob with a newline
+    return blobs
+
+
+def read_store(ref=REF):
+    """Load every task at `ref`; empty when `ref` is None or does not exist."""
+    store = Store(rev(ref) if ref else None, {}, {}, {})
+    if store.commit is None:
+        return store
+    shas = {}
     # --full-tree: without it ls-tree lists only paths under the cwd, so a
     # run from a subdirectory reads an empty store and the next write drops
     # every task
-    for line in git("ls-tree", "--full-tree", sha).splitlines():
-        meta, _, name = line.partition("\t")
-        if not name.endswith(".json"):
-            continue
-        blob = meta.split()[2]
+    for entry in git("ls-tree", "-z", "--full-tree", store.commit).split("\0"):
+        meta, _, name = entry.partition("\t")
+        if name.endswith(".json"):
+            shas[name[:-5]] = meta.split()[2]
+    for (tid, sha), data in zip(shas.items(), read_blobs(list(shas.values()))):
+        store.blobs[tid] = (sha, data)
         try:
-            tasks[name[:-5]] = normalize(json.loads(git("cat-file", "-p", blob)))
-        except json.JSONDecodeError:
-            warn(f"skipping malformed task blob {name}")
-    return tasks
+            store.tasks[tid] = parse_task(data)
+        except Unreadable as e:
+            store.unreadable[tid] = str(e)
+    return store
 
 
-def write_tree(tasks, message, expect, parents=None, purged=()):
-    """Commit `tasks` and move REF from `expect` to the new commit (CAS).
+def load():
+    """The current store, telling the user about tasks it cannot show."""
+    store = read_store()
+    for tid, why in store.unreadable.items():
+        warn(f"cannot read task {tid} ({why}) — left untouched")
+    return store
 
-    Refuses a write that loses a task present at `expect`: deletion is a
-    tombstone, and only gc, naming its ids in `purged`, may erase one.
+
+def write_store(store, tasks, message, merging=None, purged=()):
+    """Commit `tasks` on top of `store` and move REF there (CAS).
+
+    `merging` is the other parent when this is a merge. Refuses a write that
+    loses a task present in any parent: deletion is a tombstone, and only gc,
+    naming its ids in `purged`, may erase one.
     """
-    if expect:
-        before = git("ls-tree", "--full-tree", "--name-only", expect).split()
-        lost = sorted(
-            n[:-5] for n in before
-            if n.endswith(".json") and n[:-5] not in tasks and n[:-5] not in purged
+    parents = [store] + ([merging] if merging else [])
+    entries = {tid: store.blobs[tid][0] for tid in store.unreadable}
+    lost = sorted(
+        {tid for p in parents for tid in p.blobs}
+        - set(tasks) - set(entries) - set(purged)
+    )
+    if lost:
+        die(
+            f"refusing to write: {len(lost)} task(s) would be dropped "
+            f"without a tombstone ({', '.join(lost[:5])}"
+            f"{', …' if len(lost) > 5 else ''})\n"
+            f"  this is a bug in git-task; nothing was written"
         )
-        if lost:
-            die(
-                f"refusing to write: {len(lost)} task(s) would be dropped "
-                f"without a tombstone ({', '.join(lost[:5])}"
-                f"{', …' if len(lost) > 5 else ''})\n"
-                f"  this is a bug in git-task; nothing was written"
-            )
-    entries = []
-    for tid in sorted(tasks):
-        body = json.dumps(tasks[tid], indent=2, sort_keys=True) + "\n"
-        blob = git("hash-object", "-w", "--stdin", stdin=body).strip()
-        entries.append(f"100644 blob {blob}\t{tid}.json")
-    tree = git("mktree", stdin="".join(e + "\n" for e in entries)).strip()
+    # most tasks are unchanged by a write; only new content costs a process
+    known = {data: sha for p in parents for sha, data in p.blobs.values()}
+    for tid, t in tasks.items():
+        text = dump_task(t)
+        entries[tid] = known.get(text.encode()) or git(
+            "hash-object", "-w", "--stdin", stdin=text
+        ).strip()
+    tree = git(
+        "mktree",
+        stdin="".join(f"100644 blob {sha}\t{tid}.json\n" for tid, sha in entries.items()),
+    ).strip()
 
-    if parents is None:
-        parents = [expect] if expect else []
-    args = ["commit-tree", tree]
+    args = ["commit-tree", tree, "-m", message]
     for p in parents:
-        args += ["-p", p]
-    args += ["-m", message]
+        if p.commit:
+            args += ["-p", p.commit]
     commit = git(*args).strip()
 
-    ok, _, err = git_ok("update-ref", REF, commit, expect or "")
+    ok, _, err = git_ok("update-ref", REF, commit, store.commit or "")
     if not ok:
         die(f"task ref moved while writing (another process?)\n  {err}\n  retry")
     return commit
@@ -431,11 +659,74 @@ def resolve(tasks, prefix, allow_deleted=False):
     return hits[0]
 
 
-def new_id(tasks):
+def new_id(taken):
     while True:
         tid = uuid.uuid4().hex[:6]
-        if tid not in tasks:
+        if tid not in taken:
             return tid
+
+
+def change_task(prefix, verb, change, allow_deleted=False, detail=None):
+    """The one path by which a command changes an existing task.
+
+    Loads the store, calls `change(task, now)`, and commits the result, all
+    against the same state. `change` returns False when there is nothing to do.
+    Returns (task, whether it changed).
+    """
+    store = load()
+    tid = resolve(store.tasks, prefix, allow_deleted)
+    t = store.tasks[tid]
+    if change(t, now()) is False:
+        return t, False
+    write_store(store, store.tasks, f"task: {verb} {tid} {detail or t.get('title', '')}")
+    return t, True
+
+
+# ----------------------------------------------------------------- history --
+
+# Trailer on an undo commit naming the commit it undid. Following it is what
+# lets repeated undos walk back instead of toggling the last change.
+UNDOES = "Task-Undoes: "
+
+
+def last_change(tid, start):
+    """Newest commit at or before `start` that touched the task, and the commit
+    it undid, if it is an undo. (None, None) when there is none.
+
+    First-parent, so a sync that brought in remote edits is one change.
+    """
+    out = git(
+        "log", "-1", "--first-parent", "--format=%H%n%b", start,
+        "--", f":(top){tid}.json",
+    )
+    if not out:
+        return None, None
+    commit, *body = out.splitlines()
+    undone = [ln[len(UNDOES):] for ln in body if ln.startswith(UNDOES)]
+    return commit, (undone[-1] if undone else None)
+
+
+def find_undo(tid, head, current):
+    """The latest change to the task that is not undone yet.
+
+    Returns (commit, task before it), or (None, None).
+    """
+    at = head
+    while at:
+        commit, undone = last_change(tid, at)
+        if commit is None:
+            break
+        at = rev(f"{undone or commit}^")
+        if undone:
+            continue
+        before = read_store(at)
+        if tid in before.unreadable:
+            die(f"cannot undo: the previous version of {tid} is unreadable")
+        old = before.tasks.get(tid)
+        # a change that only moved timestamps is invisible; skip over it
+        if old is None or content(old) != content(current):
+            return commit, old
+    return None, None
 
 
 # -------------------------------------------------------------- formatting --
@@ -465,13 +756,45 @@ def emit(obj):
     sys.stdout.write("\n")
 
 
+def report(a, t, *lines):
+    """Answer a command about one task: the task as JSON, or the given lines."""
+    if a.json:
+        emit(public(t))
+        return
+    for line in lines:
+        print(line)
+
+
+def outcome(word, t):
+    return f"{green(word)} {cyan(t['id'])}  {t.get('title', '')}"
+
+
 def fmt_row(tid, t, width=0):
     status = t.get("status", "open")
-    paint = {"open": lambda s: s, "doing": yellow, "done": green}.get(status, dim)
-    g = GLYPH.get(status, "?")
+    s = STATUSES.get(status, UNKNOWN_STATUS)
     tags = " ".join(f"#{x}" for x in t.get("tags", []))
-    line = f"{cyan(tid)}  {paint(g)} {paint(status.ljust(5))}  {t.get('title','').ljust(width)}"
+    line = f"{cyan(tid)}  {s.paint(s.glyph)} {s.paint(status.ljust(5))}  {t.get('title','').ljust(width)}"
     return line.rstrip() + (f"  {dim(tags)}" if tags else "")
+
+
+def fmt_merged(tid, m, local, upstream):
+    """What a sync did to one task. A discarded value names where it still is."""
+    if m.added:
+        return [f"  {cyan(tid)} added remotely"]
+    lines = []
+    clean = [x for x in m.took if x not in m.lost_local]
+    if clean:
+        lines.append(f"  {cyan(tid)} took {', '.join(clean)} from remote")
+    for side, lost, commit in (
+        ("local", m.lost_local, local),
+        ("remote", m.lost_remote, upstream),
+    ):
+        if lost:
+            lines.append(
+                f"  {yellow(tid)} changed on both sides: discarded {side} "
+                f"{', '.join(lost)} — see: git show {commit[:12]}:{tid}.json"
+            )
+    return lines
 
 
 def show_task(tid, t):
@@ -525,28 +848,27 @@ def cmd_init(a):
 
 def cmd_add(a):
     require_repo()
-    head = rev(REF)
-    tasks = read_tree()
-    tid = new_id(tasks)
-    body = read_body_file(a.body_file) if a.body_file else a.body
-    if body is None and not a.no_edit and not a.json and interactive():
-        body = edit_text(
-            "",
-            f"Body for task: {a.title}\n"
-            "Lines starting with '#' are ignored.\n"
-            "Save an empty file to leave the body blank.",
-        )
-    tasks[tid] = new_task(tid, a.title, body, a.tag)
-    write_tree(tasks, f"task: add {tid} {a.title}", head)
-    if a.json:
-        emit(public(tasks[tid]))
-        return
-    print(f"{green('added')} {cyan(tid)}  {a.title}")
+
+    def save(body):
+        store = load()
+        tid = new_id(store.blobs)
+        t = new_task(tid, a.title, body, a.tag or [], now())
+        write_store(store, {**store.tasks, tid: t}, f"task: add {tid} {a.title}")
+        report(a, t, outcome("added", t))
+
+    if a.body_file is not None:
+        save(read_body_file(a.body_file))
+    elif a.body is None and not a.no_edit and not a.json and interactive():
+        header = f"Body for task: {a.title}\nLeave it empty for a task without a body."
+        with composed("", header) as body:
+            save(body)
+    else:
+        save(a.body or "")
 
 
 def cmd_list(a):
     require_repo()
-    tasks = read_tree()
+    tasks = load().tasks
     if not tasks:
         if a.json:
             emit([])
@@ -557,11 +879,13 @@ def cmd_list(a):
     if a.status:
         rows = [(k, t) for k, t in rows if t.get("status") == a.status]
     elif not a.all and not a.deleted:
-        rows = [(k, t) for k, t in rows if t.get("status") != "done"]
+        rows = [
+            (k, t) for k, t in rows
+            if STATUSES.get(t.get("status"), UNKNOWN_STATUS).listed
+        ]
     if a.tag:
         rows = [(k, t) for k, t in rows if a.tag in t.get("tags", [])]
-    order = {"doing": 0, "open": 1, "done": 2}
-    rows.sort(key=lambda kv: (order.get(kv[1].get("status"), 9), kv[1].get("created", "")))
+    rows.sort(key=lambda kv: (status_rank(kv[1].get("status")), kv[1].get("created", "")))
     if a.json:
         emit([public(t) for _, t in rows])
         return
@@ -575,7 +899,7 @@ def cmd_list(a):
 
 def cmd_show(a):
     require_repo()
-    tasks = read_tree()
+    tasks = load().tasks
     tid = resolve(tasks, a.id, allow_deleted=True)
     if a.json:
         emit(public(tasks[tid]))
@@ -583,121 +907,97 @@ def cmd_show(a):
     show_task(tid, tasks[tid])
 
 
-def _set_status(a, status):
+def cmd_set_status(a):
     require_repo()
-    head = rev(REF)
-    tasks = read_tree()
-    tid = resolve(tasks, a.id)
-    if tasks[tid].get("status") == status:
-        if a.json:
-            emit(public(tasks[tid]))
-            return
-        print(dim(f"{tid} is already {status}"))
-        return
-    set_field(tasks[tid], "status", status, now())
-    refresh(tasks[tid])
-    write_tree(tasks, f"task: {status} {tid}", head)
-    if a.json:
-        emit(public(tasks[tid]))
-        return
-    print(f"{green(status)} {cyan(tid)}  {tasks[tid].get('title','')}")
 
+    def change(t, now):
+        if t.get("status") == a.status:
+            return False
+        edit(t, now, {"status": a.status})
 
-def cmd_start(a):
-    _set_status(a, "doing")
-
-
-def cmd_done(a):
-    _set_status(a, "done")
-
-
-def cmd_reopen(a):
-    _set_status(a, "open")
+    t, changed = change_task(a.id, a.status, change)
+    if changed:
+        report(a, t, outcome(a.status, t))
+    else:
+        report(a, t, dim(f"{t['id']} is already {a.status}"))
 
 
 def cmd_edit(a):
     require_repo()
-    head = rev(REF)
-    tasks = read_tree()
-    tid = resolve(tasks, a.id)
-    t = tasks[tid]
-    ts = now()
-    changed = []
-    if a.title:
-        set_field(t, "title", a.title, ts)
-        changed.append("title")
-    if a.body_file:
-        set_field(t, "body", read_body_file(a.body_file), ts)
-        changed.append("body")
-    elif a.body is not None:
-        body = a.body
-        if body == EDIT_SENTINEL:
-            if a.json or not interactive():
-                die("--body needs a value when not running interactively")
-            body = edit_text(
-                t.get("body", ""),
-                f"Body for task: {t.get('title','')}\n"
-                "Lines starting with '#' are ignored.",
-            )
-        set_field(t, "body", body, ts)
-        changed.append("body")
-    if a.status:
-        set_field(t, "status", a.status, ts)
-        changed.append("status")
-    for tag in a.tag or []:
-        set_tag(t, tag, False, ts)
-        changed.append("tags")
-    for tag in a.untag or []:
-        set_tag(t, tag, True, ts)
-        changed.append("tags")
+    compose = a.body == EDIT_SENTINEL
+    if compose and (a.json or not interactive()):
+        die("--body needs a value when not running interactively")
+    fields = {}
+    if a.title is not None:
+        fields["title"] = a.title
+    if a.body_file is not None:
+        fields["body"] = read_body_file(a.body_file)
+    elif a.body is not None and not compose:
+        fields["body"] = a.body
+    changed = [*fields, *(["body"] if compose else []), *(["tags"] if a.tag or a.untag else [])]
     if not changed:
-        die("nothing to change — pass --title/--body/--body-file/--status/--tag/--untag")
-    refresh(t)
-    write_tree(tasks, f"task: edit {tid} ({', '.join(dict.fromkeys(changed))})", head)
-    if a.json:
-        emit(public(t))
+        die("nothing to change — pass --title/--body/--body-file/--tag/--untag")
+
+    def save(tid, fields, composed_from=None):
+        def change(t, now):
+            if composed_from is not None and t.get("body", "") != composed_from:
+                die(f"the body of {tid} changed while you were editing it")
+            edit(t, now, fields, a.tag or (), a.untag or ())
+
+        t, _ = change_task(tid, "edit", change, detail=f"({', '.join(changed)})")
+        report(a, t, outcome("updated", t))
+
+    if not compose:
+        save(a.id, fields)
         return
-    print(f"{green('updated')} {cyan(tid)}  {t.get('title','')}")
+    # compose first, then load and write: the store may move while the editor
+    # is open
+    tasks = load().tasks
+    tid = resolve(tasks, a.id)
+    initial = tasks[tid].get("body", "")
+    with composed(initial, f"Body for task: {tasks[tid].get('title', '')}") as body:
+        save(tid, {**fields, "body": body}, composed_from=initial)
 
 
 def cmd_rm(a):
     require_repo()
-    head = rev(REF)
-    tasks = read_tree()
-    tid = resolve(tasks, a.id)
-    t = tasks[tid]
-    t["_meta"]["deleted"] = now()
-    refresh(t)
-    write_tree(tasks, f"task: remove {tid} {t.get('title','')}", head)
-    if a.json:
-        emit(public(t))
-        return
-    print(f"{green('removed')} {cyan(tid)}  {t.get('title','')}")
-    print(dim(f"  tombstoned — restore with: git task restore {tid}"))
+    t, _ = change_task(a.id, "remove", delete)
+    report(
+        a, t,
+        outcome("removed", t),
+        dim(f"  tombstoned — restore with: git task restore {t['id']}"),
+    )
 
 
 def cmd_restore(a):
     require_repo()
-    head = rev(REF)
-    tasks = read_tree()
-    tid = resolve(tasks, a.id, allow_deleted=True)
-    t = tasks[tid]
-    if not is_deleted(t):
-        if a.json:
-            emit(public(t))
-            return
-        print(dim(f"{tid} is not deleted"))
-        return
-    # clearing the tombstone is not enough: another machine may still hold it,
-    # so bump a live stamp that will outrank the tombstone when they merge
-    t["_meta"]["deleted"] = None
-    set_field(t, "status", t.get("status", "open"), now())
-    refresh(t)
-    write_tree(tasks, f"task: restore {tid} {t.get('title','')}", head)
-    if a.json:
-        emit(public(t))
-        return
-    print(f"{green('restored')} {cyan(tid)}  {t.get('title','')}")
+
+    def change(t, now):
+        if not is_deleted(t):
+            return False
+        restore(t, now)
+
+    t, changed = change_task(a.id, "restore", change, allow_deleted=True)
+    if changed:
+        report(a, t, outcome("restored", t))
+    else:
+        report(a, t, dim(f"{t['id']} is not deleted"))
+
+
+def cmd_undo(a):
+    require_repo()
+    store = load()
+    tid = resolve(store.tasks, a.id, allow_deleted=True)
+    t = store.tasks[tid]
+    commit, old = find_undo(tid, store.commit, t)
+    if commit is None:
+        die(f"nothing left to undo for {tid}")
+    undone = git("log", "-1", "--format=%s", commit).strip()
+    revert(t, old, now())
+    write_store(
+        store, store.tasks, f"task: undo {tid} {t.get('title', '')}\n\n{UNDOES}{commit}"
+    )
+    report(a, t, outcome("undid", t), dim(f"  {undone}"))
 
 
 def cmd_log(a):
@@ -710,29 +1010,19 @@ def cmd_log(a):
 
 def cmd_gc(a):
     require_repo()
-    head = rev(REF)
-    tasks = read_tree()
+    store = load()
     cutoff = datetime.now(timezone.utc) - timedelta(days=a.older_than)
-    doomed = []
-    for tid, t in tasks.items():
-        if not is_deleted(t):
-            continue
-        try:
-            when = datetime.fromisoformat(t["_meta"]["deleted"])
-        except (TypeError, ValueError):
-            continue
-        if when < cutoff:
-            doomed.append(tid)
+    doomed = [tid for tid, t in store.tasks.items() if purgeable(t, cutoff)]
     if not doomed:
         print(dim(f"no tombstones older than {a.older_than} days"))
         return
     for tid in doomed:
-        print(f"  purging {tid}  {tasks[tid].get('title','')}")
-        del tasks[tid]
+        print(f"  purging {tid}  {store.tasks[tid].get('title','')}")
     if a.dry_run:
         print(dim("dry run — nothing written"))
         return
-    write_tree(tasks, f"task: gc {len(doomed)} tombstone(s)", head, purged=doomed)
+    kept = {tid: t for tid, t in store.tasks.items() if tid not in doomed}
+    write_store(store, kept, f"task: gc {len(doomed)} tombstone(s)", purged=doomed)
     print(f"{green('purged')} {len(doomed)} tombstone(s)")
     warn(
         "a clone that has not synced since the purge will resurrect these "
@@ -741,21 +1031,46 @@ def cmd_gc(a):
 
 
 def cmd_merge_driver(a):
-    """git merge driver: %O %A %B. Writes the merged result over %A."""
-    def load(path):
-        try:
-            with open(path) as fh:
-                text = fh.read().strip()
-            return normalize(json.loads(text)) if text else None
-        except (OSError, json.JSONDecodeError):
-            return None
+    """git merge driver: %O %A %B. Writes the merged result over %A.
 
-    merged, _, _ = merge_task(load(a.ours), load(a.theirs))
-    if merged is None:
+    Exits 1 without writing when a side is unreadable, which git reports as a
+    conflict for the user to settle.
+    """
+    def load_side(path):
+        with open(path, "rb") as fh:
+            data = fh.read()
+        return parse_task(data) if data.strip() else None
+
+    try:
+        ours, theirs = load_side(a.ours), load_side(a.theirs)
+    except (OSError, Unreadable) as e:
+        die(f"cannot merge task: {e}")
+    if ours is None and theirs is None:
         return 1
-    with open(a.ours, "w") as fh:
-        fh.write(json.dumps(merged, indent=2, sort_keys=True) + "\n")
+    with open(a.ours, "w", encoding="utf-8") as fh:
+        fh.write(dump_task(merge_task(ours, theirs).task))
     return 0
+
+
+def merge_upstream(remote, local, upstream, base):
+    """Merge diverged histories into REF and say what happened to each task."""
+    ours, theirs = read_store(local), read_store(upstream)
+    for side, store in (("local", ours), (remote, theirs)):
+        if store.unreadable:
+            listed = "".join(f"\n  {t}: {why}" for t, why in store.unreadable.items())
+            die(
+                f"cannot merge, unreadable task(s) on the {side} side:{listed}\n"
+                f"  nothing was changed; a newer git-task may be able to read them"
+            )
+    merged = merge_trees(ours.tasks, theirs.tasks, read_store(base).tasks)
+    write_store(
+        ours, {tid: m.task for tid, m in merged.items()},
+        f"task: merge {remote}", merging=theirs,
+    )
+    for tid, m in merged.items():
+        for line in fmt_merged(tid, m, local, upstream):
+            print(line)
+    print(f"{green('merged')} — {len(merged)} task(s)")
 
 
 def cmd_sync(a):
@@ -765,7 +1080,7 @@ def cmd_sync(a):
         die("no remote configured")
     tracking = f"refs/remotes/{remote}/tasks/index"
 
-    print(f"fetching {bold(remote)} …")
+    print(f"fetching {bold(remote)} …", flush=True)
     ok, _, err = git_ok("fetch", remote, FETCH_SPEC.format(remote=remote))
     if not ok:
         die(f"fetch failed: {err}")
@@ -778,7 +1093,7 @@ def cmd_sync(a):
     if upstream is not None:
         if local is None:
             git("update-ref", REF, upstream, "")
-            print(f"{green('pulled')} {len(read_tree())} task(s) from {remote}")
+            print(f"{green('pulled')} {len(load().tasks)} task(s) from {remote}")
         elif local == upstream:
             print(dim("already up to date"))
         else:
@@ -790,21 +1105,17 @@ def cmd_sync(a):
                 git("update-ref", REF, upstream, local)
                 print(f"{green('fast-forward')} to {upstream[:7]}")
             else:
-                merged, notes = merge_trees(read_tree(local), read_tree(upstream))
-                for n in notes:
-                    print(n)
-                write_tree(
-                    merged, f"task: merge {remote}", local, parents=[local, upstream]
-                )
-                print(f"{green('merged')} — {len(merged)} task(s)")
+                merge_upstream(remote, local, upstream, base)
 
     if a.no_push:
         print(dim("skipping push (--no-push)"))
         return
-    ok, _, err = git_ok("push", remote, f"{REF}:{REF}")
+    ok, out, err = git_ok("push", "--porcelain", remote, f"{REF}:{REF}")
     if not ok:
         die(f"push failed — run 'git task sync' again\n  {err}")
-    print(f"{green('pushed')} to {remote}")
+    # porcelain marks a ref the remote already had with "="
+    if not any(ln.startswith("=") for ln in out.splitlines()):
+        print(f"{green('pushed')} to {remote}")
 
 
 # -------------------------------------------------------------------- main --
@@ -830,7 +1141,7 @@ def main():
     s.set_defaults(fn=cmd_init)
 
     s = jsonable(sub.add_parser("add", help="add a task"))
-    s.add_argument("title")
+    s.add_argument("title", type=parse_title)
     g = s.add_mutually_exclusive_group()
     g.add_argument("-b", "--body", help="body text; omit to compose in $EDITOR")
     g.add_argument(
@@ -842,9 +1153,7 @@ def main():
     )
     s.set_defaults(fn=cmd_add)
 
-    s = jsonable(
-        sub.add_parser("list", aliases=["ls"], help="list tasks (open by default)")
-    )
+    s = jsonable(sub.add_parser("list", help="list tasks (unfinished by default)"))
     s.add_argument("-a", "--all", action="store_true", help="include done")
     s.add_argument("-s", "--status", choices=STATUSES)
     s.add_argument("-t", "--tag")
@@ -855,19 +1164,14 @@ def main():
     s.add_argument("id")
     s.set_defaults(fn=cmd_show)
 
-    for name, fn, helptext in (
-        ("start", cmd_start, "mark a task doing"),
-        ("done", cmd_done, "mark a task done"),
-        ("reopen", cmd_reopen, "mark a task open"),
-        ("restore", cmd_restore, "undelete a task"),
-    ):
-        s = jsonable(sub.add_parser(name, help=helptext))
+    for status, spec in STATUSES.items():
+        s = jsonable(sub.add_parser(spec.verb, help=f"mark a task {status}"))
         s.add_argument("id")
-        s.set_defaults(fn=fn)
+        s.set_defaults(fn=cmd_set_status, status=status)
 
     s = jsonable(sub.add_parser("edit", help="edit a task"))
     s.add_argument("id")
-    s.add_argument("--title")
+    s.add_argument("--title", type=parse_title)
     g = s.add_mutually_exclusive_group()
     g.add_argument(
         "--body",
@@ -878,7 +1182,6 @@ def main():
     g.add_argument(
         "-F", "--body-file", metavar="PATH", help="read the new body from PATH ('-' = stdin)"
     )
-    s.add_argument("--status", choices=STATUSES)
     s.add_argument("-t", "--tag", action="append")
     s.add_argument("-u", "--untag", action="append")
     s.set_defaults(fn=cmd_edit)
@@ -886,6 +1189,16 @@ def main():
     s = jsonable(sub.add_parser("rm", help="remove a task (tombstoned, restorable)"))
     s.add_argument("id")
     s.set_defaults(fn=cmd_rm)
+
+    s = jsonable(sub.add_parser("restore", help="undelete a task"))
+    s.add_argument("id")
+    s.set_defaults(fn=cmd_restore)
+
+    s = jsonable(
+        sub.add_parser("undo", help="undo the last change to a task; repeat to go further back")
+    )
+    s.add_argument("id")
+    s.set_defaults(fn=cmd_undo)
 
     s = sub.add_parser("log", help="task history")
     s.add_argument("-n", type=int, default=20)

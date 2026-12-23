@@ -40,9 +40,10 @@ git task add "title" -F body.md         # long body from a file ('-' = stdin)
 git task start <id>           # -> doing
 git task done <id>            # -> done
 git task reopen <id>          # -> open
-git task edit <id> --title T --body B --status S -t addtag -u removetag
+git task edit <id> --title T --body B -t addtag -u removetag
 git task rm <id>              # tombstone (recoverable)
 git task restore <id>
+git task undo <id>            # undo its last change; repeat to go further back
 
 git task log                  # change history
 git task sync                 # fetch + merge + push
@@ -55,7 +56,7 @@ An ambiguous prefix exits 1 with the candidates listed.
 ## Reading tasks: use --json
 
 **Prefer `--json` over parsing the human output.** It is supported on `list`,
-`show`, `add`, `edit`, `start`, `done`, `reopen`, `rm` and `restore`.
+`show`, `add`, `edit`, `start`, `done`, `reopen`, `rm`, `restore` and `undo`.
 
 ```sh
 git task list --json          # JSON array (empty store or no match -> [])
@@ -80,7 +81,7 @@ The same status filters apply in JSON mode, so **`list --json` omits done tasks
 unless you pass `-a`**, and tombstoned tasks only appear with `--deleted`.
 
 Errors do not produce JSON: on failure stdout is empty, the message goes to
-stderr, and the exit code is 1. Check the exit code before parsing stdout.
+stderr, and the exit code is 1 (2 for bad arguments). Check the exit code before parsing stdout.
 
 ### Fallback: human output
 
@@ -135,11 +136,14 @@ Sync prints exactly that:
 
 ```
 164189 took title from remote
-164189 kept local title — remote had a different value, discarded
+164189 changed on both sides: discarded local title — see: git show 1f2e3d4c5b6a:164189.json
 ```
 
-Surface those lines to the user verbatim. They are the only record that data was
-dropped.
+`took` is a normal remote change. Surface every `changed on both sides` line to
+the user verbatim: it means one side's edit lost, and its `git show` command
+prints the task as the losing side had it.
+
+If sync stops on an unreadable task, tell the user. Do not delete the blob.
 
 ## Typical flows
 
