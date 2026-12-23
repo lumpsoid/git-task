@@ -30,7 +30,9 @@ If `git-task` is missing, say so — do not fall back to inventing a TODO file.
 git task list                 # open + doing (default view)
 git task list -a              # include done
 git task list -s doing        # filter by status: open | doing | done
-git task list -t bug          # filter by tag
+git task list -t bug          # filter by tag; -t a -t b requires both
+git task list --grep text     # title or body contains text (any case); -a for done
+git task list -n 10           # at most ten
 git task list --deleted       # tombstoned tasks
 git task show <id>            # full detail incl. body
 
@@ -63,9 +65,14 @@ An ambiguous prefix exits 1 with the candidates listed.
 
 ```sh
 git task list --json          # JSON array (empty store or no match -> [])
+git task list --json --no-body  # the same without bodies
 git task show <id> --json     # single JSON object
 git task add "title" --json   # returns the created task, incl. its new id
 ```
+
+**Start with `list --json --no-body`**, then `show` the tasks you need. Bodies can
+make a full listing hundreds of kilobytes. Use `--grep` instead of listing
+everything and searching it yourself.
 
 Every one returns the same object shape:
 

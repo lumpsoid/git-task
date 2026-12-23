@@ -285,6 +285,29 @@ class CommandTest(RepoTest):
         self.ok("reopen", c)
         self.assertEqual(self.shown(c)["status"], "open")
 
+    def test_list_filters_combine(self):
+        def add(title, body, *tags):
+            args = [x for t in tags for x in ("-t", t)]
+            return json.loads(self.ok("add", title, "-b", body, *args, "--json"))["id"]
+
+        a = add("Parser panic", "", "bug", "core")
+        b = add("other", "see the PARSER", "bug")
+        c = add("parser docs", "", "docs")
+        self.ok("done", c)
+        ids = lambda *args: [t["id"] for t in json.loads(self.ok("list", "--json", *args))]
+        self.assertEqual(ids("--grep", "parser"), [a, b])
+        self.assertEqual(ids("--grep", "parser", "-a"), [a, b, c])
+        self.assertEqual(ids("-t", "bug", "-t", "core"), [a])
+        self.assertEqual(ids("--grep", "parser", "-n", "1"), [a])
+        self.assertEqual(ids("--grep", "p.rser"), [])
+        self.assertEqual(self.task("list", "-n", "0").returncode, 2)
+
+    def test_list_without_bodies(self):
+        self.ok("add", "t", "-b", "long")
+        full, light = (json.loads(self.ok("list", "--json", *x))[0] for x in ((), ("--no-body",)))
+        self.assertEqual(full.pop("body"), "long")
+        self.assertEqual(light, full)
+
     def test_undo_walks_back_through_every_change(self):
         tid = self.add("one")
         self.ok("edit", tid, "--title", "two", "-t", "x")

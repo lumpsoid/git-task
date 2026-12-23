@@ -36,6 +36,8 @@ git task add "title" -b body      # or pass it inline
 git task add "title" -F body.md   # or read it from a file ('-' = stdin)
 git task add "title" --no-edit    # or skip the body entirely
 git task list                     # open + doing; -a all, --deleted tombstones
+git task list --grep text         # title or body contains it; add -a for done
+git task list -t a -t b -n 10     # both tags, at most ten
 git task show <id>                # ids may be abbreviated, like git
 git task start|done|reopen <id>
 git task edit <id> --title … --body … -t tag -u tag
@@ -106,7 +108,8 @@ $ git task add "fix the parser" -t bug --json
 }
 ```
 
-`list --json` returns an array, empty (`[]`) when nothing matches. The `_meta`
+`list --json` returns an array, empty (`[]`) when nothing matches. Add `--no-body`
+to leave the bodies out, which is most of the output in a large backlog. The `_meta`
 merge bookkeeping is deliberately omitted; the only part callers need,
 whether the task is tombstoned, is exposed as the `deleted` boolean. Status
 filters still apply, so pass `-a` if you want done tasks. On error, stdout stays
