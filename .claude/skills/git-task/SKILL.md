@@ -122,8 +122,9 @@ compare-and-swap on the ref. Writing raw blobs corrupts the merge model.
   `git archive` do not carry them either.
 - **`rm` tombstones rather than erasing.** The blob stays in the tree; `list`
   filters it. Use `restore` to bring it back, not `add`.
-- **`error: task ref moved while writing`** means a concurrent write won the
-  compare-and-swap. Just re-run the command.
+- **Parallel commands are safe.** A write that loses the race is redone on top
+  of the other one. `could not update the task ref` means it kept failing for
+  15 seconds and wrote nothing; the git error below it says why.
 - **Do not `git task gc`** unless the user explicitly asks. Purging a tombstone
   that another clone has not seen resurrects the task there.
 

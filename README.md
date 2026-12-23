@@ -126,7 +126,8 @@ that merge with zero conflicts.
 
 **Writes are compare-and-swap.** Every update runs
 `git update-ref refs/tasks/index <new> <old>`, so a concurrent local write is
-caught instead of clobbering.
+caught instead of clobbering. The command then redoes its change on top of the
+other write, so parallel `git task` commands all land.
 
 **Writes never lose a task.** Before committing, a write checks that every task
 in the tree it replaces is still there. Deletion is a tombstone, and only

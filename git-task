@@ -20,9 +20,11 @@ import argparse
 import copy
 import json
 import os
+import random
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -38,6 +40,10 @@ FIELDS = ("title", "status", "body")
 EPOCH = "0000-00-00T00:00:00+00:00"
 
 DRIVER_NAME = "gittask"
+
+# how long a write keeps retrying while other processes move the ref
+RETRY_SECONDS = 15
+RETRY_PAUSE = 0.1
 
 # marks `--body` given with no value, meaning "open the editor"
 EDIT_SENTINEL = "\x00edit"
@@ -593,16 +599,55 @@ def read_store(ref=REF):
     return store
 
 
-def load():
-    """The current store, telling the user about tasks it cannot show."""
+def load(warned=None):
+    """The current store, telling the user about tasks it cannot show.
+    `warned` collects the ids already reported, so a retry does not repeat them."""
+    warned = set() if warned is None else warned
     store = read_store()
     for tid, why in store.unreadable.items():
-        warn(f"cannot read task {tid} ({why}) — left untouched")
+        if tid not in warned:
+            warn(f"cannot read task {tid} ({why}) — left untouched")
+            warned.add(tid)
     return store
 
 
+class RefMoved(Exception):
+    """Another process wrote first; the change must be redone on its result."""
+
+
+def move_ref(new, old):
+    """Point REF at `new`, only if it is still at `old` (None: not there yet)."""
+    ok, _, err = git_ok("update-ref", REF, new, old or "")
+    if not ok:
+        raise RefMoved(err)
+
+
+def retrying(attempt):
+    """Run `attempt()` until no other process gets in between.
+
+    `attempt` reads the store afresh each time, so its change lands on top of
+    the other write instead of replacing it. It must not print or prompt before
+    its write succeeds. The pause is random so that writers fall out of step.
+    """
+    deadline = time.monotonic() + RETRY_SECONDS
+    while True:
+        try:
+            return attempt()
+        except RefMoved as e:
+            if time.monotonic() > deadline:
+                die(f"could not update the task ref for {RETRY_SECONDS}s; "
+                    f"nothing was written\n  {e}")
+        time.sleep(random.uniform(0, RETRY_PAUSE))
+
+
+def update_store(change):
+    """Return `change(store)`, which writes on top of the current store."""
+    warned = set()
+    return retrying(lambda: change(load(warned)))
+
+
 def write_store(store, tasks, message, merging=None, purged=()):
-    """Commit `tasks` on top of `store` and move REF there (CAS).
+    """Commit `tasks` on top of `store` and move REF there, or raise RefMoved.
 
     `merging` is the other parent when this is a merge. Refuses a write that
     loses a task present in any parent: deletion is a tombstone, and only gc,
@@ -639,9 +684,7 @@ def write_store(store, tasks, message, merging=None, purged=()):
             args += ["-p", p.commit]
     commit = git(*args).strip()
 
-    ok, _, err = git_ok("update-ref", REF, commit, store.commit or "")
-    if not ok:
-        die(f"task ref moved while writing (another process?)\n  {err}\n  retry")
+    move_ref(commit, store.commit)
     return commit
 
 
@@ -673,13 +716,15 @@ def change_task(prefix, verb, change, allow_deleted=False, detail=None):
     against the same state. `change` returns False when there is nothing to do.
     Returns (task, whether it changed).
     """
-    store = load()
-    tid = resolve(store.tasks, prefix, allow_deleted)
-    t = store.tasks[tid]
-    if change(t, now()) is False:
-        return t, False
-    write_store(store, store.tasks, f"task: {verb} {tid} {detail or t.get('title', '')}")
-    return t, True
+    def write(store):
+        tid = resolve(store.tasks, prefix, allow_deleted)
+        t = store.tasks[tid]
+        if change(t, now()) is False:
+            return t, False
+        write_store(store, store.tasks, f"task: {verb} {tid} {detail or t.get('title', '')}")
+        return t, True
+
+    return update_store(write)
 
 
 # ----------------------------------------------------------------- history --
@@ -850,10 +895,13 @@ def cmd_add(a):
     require_repo()
 
     def save(body):
-        store = load()
-        tid = new_id(store.blobs)
-        t = new_task(tid, a.title, body, a.tag or [], now())
-        write_store(store, {**store.tasks, tid: t}, f"task: add {tid} {a.title}")
+        def write(store):
+            tid = new_id(store.blobs)
+            t = new_task(tid, a.title, body, a.tag or [], now())
+            write_store(store, {**store.tasks, tid: t}, f"task: add {tid} {a.title}")
+            return t
+
+        t = update_store(write)
         report(a, t, outcome("added", t))
 
     if a.body_file is not None:
@@ -986,17 +1034,21 @@ def cmd_restore(a):
 
 def cmd_undo(a):
     require_repo()
-    store = load()
-    tid = resolve(store.tasks, a.id, allow_deleted=True)
-    t = store.tasks[tid]
-    commit, old = find_undo(tid, store.commit, t)
-    if commit is None:
-        die(f"nothing left to undo for {tid}")
-    undone = git("log", "-1", "--format=%s", commit).strip()
-    revert(t, old, now())
-    write_store(
-        store, store.tasks, f"task: undo {tid} {t.get('title', '')}\n\n{UNDOES}{commit}"
-    )
+
+    def write(store):
+        tid = resolve(store.tasks, a.id, allow_deleted=True)
+        t = store.tasks[tid]
+        commit, old = find_undo(tid, store.commit, t)
+        if commit is None:
+            die(f"nothing left to undo for {tid}")
+        undone = git("log", "-1", "--format=%s", commit).strip()
+        revert(t, old, now())
+        write_store(
+            store, store.tasks, f"task: undo {tid} {t.get('title', '')}\n\n{UNDOES}{commit}"
+        )
+        return t, undone
+
+    t, undone = update_store(write)
     report(a, t, outcome("undid", t), dim(f"  {undone}"))
 
 
@@ -1010,19 +1062,24 @@ def cmd_log(a):
 
 def cmd_gc(a):
     require_repo()
-    store = load()
     cutoff = datetime.now(timezone.utc) - timedelta(days=a.older_than)
-    doomed = [tid for tid, t in store.tasks.items() if purgeable(t, cutoff)]
+
+    def write(store):
+        doomed = {tid: t for tid, t in store.tasks.items() if purgeable(t, cutoff)}
+        if doomed and not a.dry_run:
+            kept = {tid: t for tid, t in store.tasks.items() if tid not in doomed}
+            write_store(store, kept, f"task: gc {len(doomed)} tombstone(s)", purged=doomed)
+        return doomed
+
+    doomed = update_store(write)
     if not doomed:
         print(dim(f"no tombstones older than {a.older_than} days"))
         return
-    for tid in doomed:
-        print(f"  purging {tid}  {store.tasks[tid].get('title','')}")
+    for tid, t in doomed.items():
+        print(f"  purging {tid}  {t.get('title','')}")
     if a.dry_run:
         print(dim("dry run — nothing written"))
         return
-    kept = {tid: t for tid, t in store.tasks.items() if tid not in doomed}
-    write_store(store, kept, f"task: gc {len(doomed)} tombstone(s)", purged=doomed)
     print(f"{green('purged')} {len(doomed)} tombstone(s)")
     warn(
         "a clone that has not synced since the purge will resurrect these "
@@ -1073,6 +1130,32 @@ def merge_upstream(remote, local, upstream, base):
     print(f"{green('merged')} — {len(merged)} task(s)")
 
 
+def integrate(remote, upstream):
+    """Bring the fetched tasks at `upstream` into REF and say what happened.
+    Returns False when neither side has any tasks."""
+    local = rev(REF)
+    if upstream is None:
+        if local is None:
+            print(dim("nothing to sync"))
+        return local is not None
+    if local is None:
+        move_ref(upstream, None)
+        print(f"{green('pulled')} {len(load().tasks)} task(s) from {remote}")
+    elif local == upstream:
+        print(dim("already up to date"))
+    else:
+        ok, out, _ = git_ok("merge-base", local, upstream)
+        base = out.strip() if ok else None
+        if base == upstream:
+            print(dim("local is ahead"))
+        elif base == local:
+            move_ref(upstream, local)
+            print(f"{green('fast-forward')} to {upstream[:7]}")
+        else:
+            merge_upstream(remote, local, upstream, base)
+    return True
+
+
 def cmd_sync(a):
     require_repo()
     remote = a.remote or default_remote()
@@ -1085,27 +1168,8 @@ def cmd_sync(a):
     if not ok:
         die(f"fetch failed: {err}")
 
-    local, upstream = rev(REF), rev(tracking)
-
-    if upstream is None and local is None:
-        print(dim("nothing to sync"))
+    if not retrying(lambda: integrate(remote, rev(tracking))):
         return
-    if upstream is not None:
-        if local is None:
-            git("update-ref", REF, upstream, "")
-            print(f"{green('pulled')} {len(load().tasks)} task(s) from {remote}")
-        elif local == upstream:
-            print(dim("already up to date"))
-        else:
-            ok_b, base_out, _ = git_ok("merge-base", local, upstream)
-            base = base_out.strip() if ok_b else None
-            if base == upstream:
-                print(dim("local is ahead"))
-            elif base == local:
-                git("update-ref", REF, upstream, local)
-                print(f"{green('fast-forward')} to {upstream[:7]}")
-            else:
-                merge_upstream(remote, local, upstream, base)
 
     if a.no_push:
         print(dim("skipping push (--no-push)"))

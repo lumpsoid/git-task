@@ -50,6 +50,50 @@ class StoreTest(RepoTest):
         self.assertEqual(self.stored_ids(), {keep})
 
 
+class ConcurrentWriteTest(RepoTest):
+    def run_together(self, *commands):
+        ps = [
+            subprocess.Popen(
+                [sys.executable, str(SCRIPT), *args], cwd=self.repo, env=self._env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for args in commands
+        ]
+        for p in ps:
+            _, err = p.communicate()
+            self.assertEqual((p.returncode, err), (0, ""))
+
+    def test_parallel_adds_all_land(self):
+        titles = [f"t{i}" for i in range(10)]
+        self.run_together(*(("add", t, "--no-edit") for t in titles))
+        stored = json.loads(self.ok("list", "--json"))
+        self.assertEqual(sorted(t["title"] for t in stored), titles)
+
+    def test_parallel_changes_to_one_task_all_land(self):
+        tid = self.add("t")
+        self.run_together(
+            ("start", tid), ("edit", tid, "--title", "new"),
+            *(("edit", tid, "-t", f"tag{i}") for i in range(5)),
+        )
+        t = self.shown(tid)
+        self.assertEqual((t["title"], t["status"], len(t["tags"])), ("new", "doing", 5))
+
+    def test_a_ref_that_stays_locked_is_reported_and_nothing_is_written(self):
+        tid = self.add("t")
+        (self.repo / ".git/refs/tasks/index.lock").touch()
+        code = (
+            "import sys; sys.path.insert(0, sys.argv.pop(1)); import support\n"
+            "m = support.load_module(); m.RETRY_SECONDS = 0; m.main()"
+        )
+        p = subprocess.run(
+            [sys.executable, "-c", code, str(SCRIPT.parent / "tests"), "done", tid],
+            cwd=self.repo, env=self._env, capture_output=True, text=True,
+        )
+        self.assertEqual((p.returncode, p.stdout), (1, ""))
+        self.assertIn("nothing was written", p.stderr)
+        self.assertEqual(self.shown(tid)["status"], "open")
+
+
 class BodyFileTest(RepoTest):
     BODY = "line one\n\n$(not expanded) `nor this`\n"
 
