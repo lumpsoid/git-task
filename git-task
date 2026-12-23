@@ -623,19 +623,32 @@ def read_blobs(shas):
     return blobs
 
 
+def tree_shas(commit):
+    """{task id: blob sha} at a commit; empty for None."""
+    if commit is None:
+        return {}
+    # --full-tree: without it ls-tree lists only paths under the cwd, so a
+    # run from a subdirectory reads an empty store and the next write drops
+    # every task
+    shas = {}
+    for entry in git("ls-tree", "-z", "--full-tree", commit).split("\0"):
+        meta, _, name = entry.partition("\t")
+        if name.endswith(".json"):
+            shas[name[:-5]] = meta.split()[2]
+    return shas
+
+
+def differing(a, b):
+    """Ids whose blob is not the same in both {id: sha} maps."""
+    return sorted(tid for tid in a.keys() | b.keys() if a.get(tid) != b.get(tid))
+
+
 def read_store(ref=REF):
     """Load every task at `ref`; empty when `ref` is None or does not exist."""
     store = Store(rev(ref) if ref else None, {}, {}, {})
     if store.commit is None:
         return store
-    shas = {}
-    # --full-tree: without it ls-tree lists only paths under the cwd, so a
-    # run from a subdirectory reads an empty store and the next write drops
-    # every task
-    for entry in git("ls-tree", "-z", "--full-tree", store.commit).split("\0"):
-        meta, _, name = entry.partition("\t")
-        if name.endswith(".json"):
-            shas[name[:-5]] = meta.split()[2]
+    shas = tree_shas(store.commit)
     for (tid, sha), data in zip(shas.items(), read_blobs(list(shas.values()))):
         store.blobs[tid] = (sha, data)
         try:
@@ -1205,6 +1218,53 @@ def merge_upstream(remote, local, upstream, base):
     print(f"{green('merged')} — {len(merged)} task(s)")
 
 
+def tracking_ref(remote):
+    """Where the remote's tasks were when last fetched or pushed."""
+    return f"refs/remotes/{remote}/tasks/index"
+
+
+def merge_base(a, b):
+    ok, out, _ = git_ok("merge-base", a, b)
+    return out.strip() if ok else None
+
+
+def cmd_status(a):
+    """How this clone differs from the remote, without contacting it."""
+    require_repo()
+    remote = a.remote or default_remote()
+    local = rev(REF)
+    upstream = rev(tracking_ref(remote)) if remote else None
+    base = tree_shas(merge_base(local, upstream) if local and upstream else None)
+    unsynced = differing(base, tree_shas(local))
+    incoming = differing(base, tree_shas(upstream))
+    if a.json:
+        emit({
+            "remote": remote,
+            "synced_before": upstream is not None,
+            "unsynced": unsynced,
+            "incoming": incoming,
+        })
+        return
+
+    hint = dim('  (use "git task sync" to fetch, merge and push)')
+    tasks = lambda ids: f"{len(ids)} task{'' if len(ids) == 1 else 's'}"
+    if local is None and upstream is None:
+        print(dim("no tasks"))
+    elif remote is None:
+        print(f"no remote configured; {tasks(unsynced)} only in this clone")
+    elif upstream is None:
+        print(f"no record of a sync with {remote}; {tasks(unsynced)} may be only in this clone")
+        print(hint)
+    elif not unsynced and not incoming:
+        print(f"in sync with {remote}, as of the last fetch")
+    else:
+        if unsynced:
+            print(f"{tasks(unsynced)} changed since the last sync with {remote}")
+        if incoming:
+            print(f"{tasks(incoming)} changed on {remote}, fetched but not merged here")
+        print(hint)
+
+
 def integrate(remote, upstream):
     """Bring the fetched tasks at `upstream` into REF and say what happened.
     Returns False when neither side has any tasks."""
@@ -1219,8 +1279,7 @@ def integrate(remote, upstream):
     elif local == upstream:
         print(dim("already up to date"))
     else:
-        ok, out, _ = git_ok("merge-base", local, upstream)
-        base = out.strip() if ok else None
+        base = merge_base(local, upstream)
         if base == upstream:
             print(dim("local is ahead"))
         elif base == local:
@@ -1236,7 +1295,7 @@ def cmd_sync(a):
     remote = a.remote or default_remote()
     if not remote:
         die("no remote configured")
-    tracking = f"refs/remotes/{remote}/tasks/index"
+    tracking = tracking_ref(remote)
 
     print(f"fetching {bold(remote)} …", flush=True)
     ok, _, err = git_ok("fetch", remote, FETCH_SPEC.format(remote=remote))
@@ -1249,9 +1308,12 @@ def cmd_sync(a):
     if a.no_push:
         print(dim("skipping push (--no-push)"))
         return
-    ok, out, err = git_ok("push", "--porcelain", remote, f"{REF}:{REF}")
+    local = rev(REF)
+    ok, out, err = git_ok("push", "--porcelain", remote, f"{local}:{REF}")
     if not ok:
         die(f"push failed — run 'git task sync' again\n  {err}")
+    # push records this by itself only where `git task init` added the refspec
+    git("update-ref", tracking, local)
     # porcelain marks a ref the remote already had with "="
     if not any(ln.startswith("=") for ln in out.splitlines()):
         print(f"{green('pushed')} to {remote}")
@@ -1367,6 +1429,12 @@ def main():
     s.add_argument("--older-than", type=int, default=90, metavar="DAYS")
     s.add_argument("--dry-run", action="store_true")
     s.set_defaults(fn=cmd_gc)
+
+    s = jsonable(
+        sub.add_parser("status", help="show what is not synced, without contacting the remote")
+    )
+    s.add_argument("--remote")
+    s.set_defaults(fn=cmd_status)
 
     s = sub.add_parser("sync", help="fetch, merge and push tasks")
     s.add_argument("--remote")

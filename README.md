@@ -48,6 +48,7 @@ git task restore <id>
 git task undo <id>                # undo its last change; repeat to go further back
 git task log                      # who changed what, when
 git task gc --older-than 90       # purge old tombstones
+git task status                   # what is not synced yet; no network
 git task sync                     # fetch, merge, push
 ```
 
@@ -239,6 +240,8 @@ Known, and real:
   until `git task init` runs. Forks do not copy custom ref namespaces,
   `actions/checkout` will not have them, and `git archive` drops them.
 - **`git push` alone does not push tasks.** Only `git task sync` does.
+  `git task status` counts the tasks changed since the last sync. Like
+  `git status`, it knows the remote only as of the last fetch.
 - **No access control.** Anyone who can push can rewrite all task history.
 - **Other forges are unverified.** Custom namespaces were tested against GitHub
   and plain remotes only; GitLab, Bitbucket and Gerrit may differ.

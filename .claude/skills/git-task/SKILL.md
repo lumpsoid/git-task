@@ -51,6 +51,7 @@ git task restore <id>
 git task undo <id>            # undo its last change; repeat to go further back
 
 git task log                  # change history
+git task status               # what is not synced; no network, safe to run
 git task sync                 # fetch + merge + push
 git task gc --older-than 90 --dry-run
 ```
@@ -174,6 +175,16 @@ the user verbatim: it means one side's edit lost, and its `git show` command
 prints the task as the losing side had it.
 
 If sync stops on an unreadable task, tell the user. Do not delete the blob.
+
+## Unsynced work
+
+`git task status` says how many tasks changed since the last sync, as of the last
+fetch. After changing tasks, run it once at the end of the session and tell the
+user what it says. Do not sync on your own. With `--json`:
+
+```json
+{"remote": "origin", "synced_before": true, "unsynced": ["81aaef"], "incoming": []}
+```
 
 ## Typical flows
 

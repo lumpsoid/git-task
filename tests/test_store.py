@@ -387,6 +387,35 @@ class SyncTest(RepoTest):
         self.add("new", cwd=self.b)
         self.assertIn("pushed", self.ok("sync", cwd=self.b))
 
+    def status(self, cwd):
+        s = json.loads(self.ok("status", "--json", cwd=cwd))
+        return s["unsynced"], s["incoming"]
+
+    def test_status_counts_tasks_in_both_directions(self):
+        self.assertEqual(self.status(self.a), ([], []))
+        self.assertIn("in sync", self.ok("status", cwd=self.a))
+        self.ok("edit", self.x, "--title", "1", cwd=self.a)
+        self.ok("edit", self.x, "--title", "2", cwd=self.a)
+        self.assertEqual(self.status(self.a), ([self.x], []))
+        self.assertIn("1 task changed since", self.ok("status", cwd=self.a))
+        self.ok("done", self.y, cwd=self.b)
+        self.ok("sync", cwd=self.b)
+        self.assertEqual(self.status(self.a), ([self.x], []))  # nothing is fetched
+        self.git("fetch", "-q", "origin", "+refs/tasks/*:refs/remotes/origin/tasks/*", cwd=self.a)
+        self.assertEqual(self.status(self.a), ([self.x], [self.y]))
+        self.ok("sync", cwd=self.a)
+        self.assertEqual(self.status(self.a), ([], []))
+
+    def test_status_before_any_sync(self):
+        c = self.repo / "c"
+        self.git("init", "-q", str(c))
+        self.assertIn("no tasks", self.ok("status", cwd=c))
+        tid = self.add("only here", cwd=c)
+        self.assertIn("no remote", self.ok("status", cwd=c))
+        self.git("remote", "add", "origin", str(self.repo / "hub.git"), cwd=c)
+        self.assertIn("no record of a sync", self.ok("status", cwd=c))
+        self.assertEqual(self.status(c), ([tid], []))
+
     def test_undo_of_a_synced_change_reaches_the_other_clone(self):
         self.ok("done", self.x, cwd=self.a)
         self.ok("sync", cwd=self.a)
