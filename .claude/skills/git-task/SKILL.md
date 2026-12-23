@@ -33,6 +33,7 @@ git task list -s doing        # filter by status: open | doing | done
 git task list -t bug          # filter by tag; -t a -t b requires both
 git task list --grep text     # title or body contains text (any case); -a for done
 git task list -n 10           # at most ten
+git task list --startable     # open, and waiting for nothing unfinished
 git task list --deleted       # tombstoned tasks
 git task show <id>            # full detail incl. body
 
@@ -46,6 +47,7 @@ git task edit <id> --title T --body B -t addtag -u removetag
 git task edit <id> --append "- log line"       # add to the end of the body
 git task edit <id> --replace "OLD" "NEW"       # change one place in the body
 git task edit <id> -F body.md --if-body HASH   # rewrite it, unless it changed
+git task edit <id> --after <id2>               # it waits for id2; --not-after to stop
 git task rm <id>              # tombstone (recoverable)
 git task restore <id>
 git task undo <id>            # undo its last change; repeat to go further back
@@ -81,7 +83,7 @@ Every one returns the same object shape:
 ```json
 {
   "id": "81aaef", "title": "umv-356", "status": "done",
-  "body": "", "body_hash": "e3b0c44298fc", "tags": [], "deleted": false,
+  "body": "", "body_hash": "e3b0c44298fc", "tags": [], "after": [], "deleted": false,
   "created": "2026-...", "updated": "2026-..."
 }
 ```
@@ -94,6 +96,10 @@ unless you pass `-a`**, and tombstoned tasks only appear with `--deleted`.
 
 Errors do not produce JSON: on failure stdout is empty, the message goes to
 stderr, and the exit code is 1 (2 for bad arguments). Check the exit code before parsing stdout.
+
+`after` lists the tasks this one waits for, finished or not. To pick the next task
+to work on, use `list --startable` instead of working it out from `after`. `start`
+does not check it.
 
 ### Fallback: human output
 

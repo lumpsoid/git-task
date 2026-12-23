@@ -190,7 +190,7 @@ class UnreadableTest(RepoTest):
 
     def test_newer_schema_is_neither_shown_nor_rewritten(self):
         self.add("first")
-        blob = self.put_raw("aaaaaa", '{"title": "x", "_meta": {"v": 3}}')
+        blob = self.put_raw("aaaaaa", '{"title": "x", "_meta": {"v": 4}}')
         self.assertNotIn("aaaaaa", self.ok("list", "-a"))
         self.add("second")
         self.assertEqual(self.git("rev-parse", "refs/tasks/index:aaaaaa.json").strip(), blob)
@@ -351,6 +351,52 @@ class CommandTest(RepoTest):
         self.assertTrue(self.shown(tid)["deleted"])
 
 
+class DependencyTest(RepoTest):
+    def setUp(self):
+        super().setUp()
+        self.a, self.b = self.add("first"), self.add("second")
+        self.ok("edit", self.b, "--after", self.a[:5])
+
+    def startable(self):
+        return [t["id"] for t in json.loads(self.ok("list", "--startable", "--json"))]
+
+    def test_startable_follows_what_a_task_waits_for(self):
+        self.assertEqual(self.shown(self.b)["after"], [self.a])
+        self.assertEqual(self.startable(), [self.a])
+        self.assertIn(f"waits for {self.a}", self.ok("list"))
+        self.assertIn("first", self.ok("show", self.b))
+        self.ok("start", self.a)
+        self.assertEqual(self.startable(), [])
+        self.ok("done", self.a)
+        self.assertEqual(self.startable(), [self.b])
+        self.assertEqual(self.task("list", "--startable", "-a").returncode, 2)
+
+    def test_a_removed_task_holds_nothing_up_and_can_still_be_dropped(self):
+        self.ok("rm", self.a)
+        self.assertEqual(self.startable(), [self.b])
+        self.ok("gc", "--older-than", "0")
+        self.assertIn("not in this store", self.ok("show", self.b))
+        self.ok("edit", self.b, "--not-after", self.a[:5])
+        self.assertEqual(self.shown(self.b)["after"], [])
+
+    def test_a_loop_is_refused(self):
+        c = json.loads(self.ok("add", "third", "--after", self.b, "--json"))["id"]
+        for tid in (self.a, self.b, c):
+            p = self.task("edit", self.a, "--after", tid)
+            self.assertEqual((p.returncode, p.stdout), (1, ""))
+            self.assertIn("wait for itself", p.stderr)
+        self.assertEqual(self.shown(self.a)["after"], [])
+
+    def test_undo_brings_a_dependency_back(self):
+        self.ok("edit", self.b, "--not-after", self.a)
+        self.ok("undo", self.b)
+        self.assertEqual(self.shown(self.b)["after"], [self.a])
+
+    def test_an_unknown_dependency_adds_nothing(self):
+        self.assertEqual(self.task("add", "t", "--after", "zzz").returncode, 1)
+        self.assertEqual(self.stored_ids(), {self.a, self.b})
+
+
 class SyncTest(RepoTest):
     def setUp(self):
         super().setUp()
@@ -429,6 +475,15 @@ class SyncTest(RepoTest):
         self.git("remote", "add", "origin", str(self.repo / "hub.git"), cwd=c)
         self.assertIn("no record of a sync", self.ok("status", cwd=c))
         self.assertEqual(self.status(c), ([tid], []))
+
+    def test_halves_of_a_loop_from_two_clones_are_shown(self):
+        self.ok("edit", self.x, "--after", self.y, cwd=self.a)
+        self.ok("edit", self.y, "--after", self.x, cwd=self.b)
+        self.ok("sync", cwd=self.a)
+        self.assertIn(f"{self.x} took dependency {self.y}", self.ok("sync", cwd=self.b))
+        self.assertEqual(self.ok("list", cwd=self.b).count("(a loop)"), 2)
+        self.ok("edit", self.x, "--not-after", self.y, cwd=self.b)
+        self.assertNotIn("(a loop)", self.ok("list", cwd=self.b))
 
     def test_undo_of_a_synced_change_reaches_the_other_clone(self):
         self.ok("done", self.x, cwd=self.a)

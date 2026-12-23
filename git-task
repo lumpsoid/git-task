@@ -10,7 +10,7 @@ Layout:
                                    a1b2c3.json  (blob)
                                    d4e5f6.json  (blob)
 
-Merge model (schema 2): every field carries its own last-write timestamp, so
+Merge model: every field carries its own last-write timestamp, so
 merging is a state-based CRDT — commutative, associative and idempotent. Two
 machines editing different *fields of the same task* both keep their work, and
 convergence does not depend on sync order or on a common merge base.
@@ -31,8 +31,12 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Callable, NamedTuple, Optional
 
-VERSION = "0.6.0"
-SCHEMA = 2
+VERSION = "0.7.0"
+SCHEMA = 3
+# Schema 3 added dependencies. A task without any is still written as schema 2,
+# which older versions read; one that has some must stop them, because their
+# merge would silently drop the dependencies.
+PLAIN_SCHEMA = 2
 
 REF = "refs/tasks/index"
 FETCH_SPEC = "+refs/tasks/*:refs/remotes/{remote}/tasks/*"
@@ -253,6 +257,9 @@ def status_rank(status):
 #     }
 #   }
 #
+# A task that waits for others also has "after", a list of their ids derived
+# from _meta.after, which has the shape of _meta.tags; its "v" is then 3.
+#
 # Everything in this section is pure: the clock comes in as `now`.
 
 
@@ -293,11 +300,11 @@ def dump_task(t):
 
 
 def normalize(t):
-    """Bring a task up to schema 2. Schema 1 tasks carry no _meta at all, so
+    """Bring a task up to a schema this version works on. Schema 1 tasks carry no _meta at all, so
     every field inherits the record-level `updated` stamp."""
     m = t.get("_meta")
     if m is not None:
-        if not isinstance(m, dict) or m.get("v") != SCHEMA:
+        if not isinstance(m, dict) or m.get("v") not in (PLAIN_SCHEMA, SCHEMA):
             v = m.get("v") if isinstance(m, dict) else None
             raise Unreadable(f"schema {v!r}, this git-task reads up to {SCHEMA}")
         m.setdefault("fields", {})
@@ -306,12 +313,21 @@ def normalize(t):
         return t
     ts = t.get("updated") or t.get("created") or EPOCH
     t["_meta"] = {
-        "v": SCHEMA,
+        "v": PLAIN_SCHEMA,
         "fields": {f: ts for f in FIELDS},
         "tags": {tag: [ts, False] for tag in t.get("tags", []) or []},
         "deleted": None,
     }
     return t
+
+
+# the set-valued parts of a task, and what a sync calls one member of each
+SETS = {"tags": "tag", "after": "dependency"}
+
+
+def members(t, kind):
+    """{name: [timestamp, removed]} of one of SETS."""
+    return t["_meta"].get(kind, {})
 
 
 def field_ts(t, f):
@@ -321,7 +337,7 @@ def field_ts(t, f):
 def live_stamps(t):
     """Every timestamp that represents the task being alive (not the tombstone)."""
     return list(t["_meta"]["fields"].values()) + [
-        ts for ts, _ in t["_meta"]["tags"].values()
+        ts for kind in SETS for ts, _ in members(t, kind).values()
     ]
 
 
@@ -346,7 +362,10 @@ def next_stamp(t, now):
 
 def refresh(t):
     """Recompute the derived views from _meta."""
-    t["tags"] = sorted(k for k, (_, dead) in t["_meta"]["tags"].items() if not dead)
+    for kind in SETS:
+        if kind == "tags" or members(t, kind):
+            t[kind] = sorted(k for k, (_, dead) in members(t, kind).items() if not dead)
+    t["_meta"]["v"] = SCHEMA if members(t, "after") else PLAIN_SCHEMA
     newest = newest_stamp(t)
     t["updated"] = newest if newest != EPOCH else t.get("created", EPOCH)
     return t
@@ -357,8 +376,8 @@ def set_field(t, f, value, ts):
     t["_meta"]["fields"][f] = ts
 
 
-def set_tag(t, tag, dead, ts):
-    t["_meta"]["tags"][tag] = [ts, dead]
+def set_member(t, kind, name, dead, ts):
+    t["_meta"].setdefault(kind, {})[name] = [ts, dead]
 
 
 def is_deleted(t):
@@ -370,28 +389,32 @@ def is_deleted(t):
     return d >= max(live_stamps(t), default=EPOCH)
 
 
-def new_task(tid, title, body, tags, now):
+def new_task(tid, title, body, tags, now, after=()):
     t = {
         "id": tid,
         "created": now,
-        "_meta": {"v": SCHEMA, "fields": {}, "tags": {}, "deleted": None},
+        "_meta": {"v": PLAIN_SCHEMA, "fields": {}, "tags": {}, "deleted": None},
     }
     for f, v in (("title", title), ("status", "open"), ("body", body)):
         set_field(t, f, v, now)
     for tag in tags:
-        set_tag(t, tag, False, now)
+        set_member(t, "tags", tag, False, now)
+    for other in after:
+        set_member(t, "after", other, False, now)
     return refresh(t)
 
 
-def edit(t, now, fields=None, tag=(), untag=()):
-    """Set fields and add or remove tags, as one change."""
+def edit(t, now, fields=None, tag=(), untag=(), after=(), not_after=()):
+    """Set fields and add or remove tags and dependencies, as one change."""
     ts = next_stamp(t, now)
     for f, value in (fields or {}).items():
         set_field(t, f, value, ts)
-    for name in tag:
-        set_tag(t, name, False, ts)
-    for name in untag:
-        set_tag(t, name, True, ts)
+    for kind, names, dead in (
+        ("tags", tag, False), ("tags", untag, True),
+        ("after", after, False), ("after", not_after, True),
+    ):
+        for name in names:
+            set_member(t, kind, name, dead, ts)
     refresh(t)
 
 
@@ -458,9 +481,53 @@ def mentions(t, text):
     return any(text in (t.get(f) or "").casefold() for f in ("title", "body"))
 
 
+def after(t):
+    """Ids of the tasks this one comes after, finished or not."""
+    return t.get("after", [])
+
+
+def unfinished(t):
+    return not is_deleted(t) and t.get("status") != "done"
+
+
+def waits(tasks, unreadable=()):
+    """{id: the unfinished tasks it waits for}, for every unfinished task.
+
+    A removed or purged task holds nothing up. An unreadable one might.
+    """
+    pending = {tid for tid, t in tasks.items() if unfinished(t)} | set(unreadable)
+    return {
+        tid: [x for x in after(t) if x in pending]
+        for tid, t in tasks.items() if unfinished(t)
+    }
+
+
+def leads_to(start, target, edges):
+    """Whether following `edges(id)` from `start` arrives at `target`."""
+    seen, todo = set(), [start]
+    while todo:
+        tid = todo.pop()
+        if tid == target:
+            return True
+        if tid not in seen:
+            seen.add(tid)
+            todo += edges(tid)
+    return False
+
+
+def in_loop(tid, waiting):
+    """Whether a task waits for itself. Edits refuse to build a loop, but two
+    clones can each add half of one."""
+    edges = lambda x: waiting.get(x, [])
+    return any(leads_to(x, tid, edges) for x in edges(tid))
+
+
 def content(t):
     """What the user sees of a task, without any timestamps."""
-    return {**{f: t.get(f) for f in FIELDS}, "tags": t["tags"], "deleted": is_deleted(t)}
+    return {
+        **{f: t.get(f) for f in FIELDS},
+        "tags": t["tags"], "after": after(t), "deleted": is_deleted(t),
+    }
 
 
 def revert(t, old, now):
@@ -477,6 +544,8 @@ def revert(t, old, now):
         {f: old.get(f) for f in FIELDS if t.get(f) != old.get(f)},
         tag=set(old["tags"]) - set(t["tags"]),
         untag=set(t["tags"]) - set(old["tags"]),
+        after=set(after(old)) - set(after(t)),
+        not_after=set(after(t)) - set(after(old)),
     )
     if is_deleted(old):
         delete(t, now)
@@ -537,24 +606,25 @@ def merge_task(ours, theirs, base=None):
         if av != bv:
             note(f, lambda t, f=f: field_ts(t, f), remote_won)
 
-    # tags: per-tag LWW with tombstones, so concurrent adds of *different*
-    # tags both survive. On an exact timestamp tie, present beats absent.
-    atags, btags = a["_meta"]["tags"], b["_meta"]["tags"]
+    # sets: per-member LWW with tombstones, so concurrent adds of *different*
+    # members both survive. On an exact timestamp tie, present beats absent.
     absent = [EPOCH, True]
-    for tag in sorted(set(atags) | set(btags)):
-        ats, adead = atags.get(tag, absent)
-        bts, bdead = btags.get(tag, absent)
-        remote_won = tag not in atags or (
-            tag in btags and (bts, not bdead) > (ats, not adead)
-        )
-        if remote_won:
-            set_tag(out, tag, bdead, bts)
-        if adead != bdead:
-            note(
-                f"tag {tag}",
-                lambda t, tag=tag: t["_meta"]["tags"].get(tag, absent)[0],
-                remote_won,
+    for kind, word in SETS.items():
+        amem, bmem = members(a, kind), members(b, kind)
+        for name in sorted(set(amem) | set(bmem)):
+            ats, adead = amem.get(name, absent)
+            bts, bdead = bmem.get(name, absent)
+            remote_won = name not in amem or (
+                name in bmem and (bts, not bdead) > (ats, not adead)
             )
+            if remote_won:
+                set_member(out, kind, name, bdead, bts)
+            if adead != bdead:
+                note(
+                    f"{word} {name}",
+                    lambda t, k=kind, n=name: members(t, k).get(n, absent)[0],
+                    remote_won,
+                )
 
     out["created"] = min(
         a.get("created") or EPOCH, b.get("created") or EPOCH
@@ -771,14 +841,14 @@ def new_id(taken):
 def change_task(prefix, verb, change, allow_deleted=False, detail=None):
     """The one path by which a command changes an existing task.
 
-    Loads the store, calls `change(task, now)`, and commits the result, all
-    against the same state. `change` returns False when there is nothing to do.
+    Loads the store, calls `change(task, now, tasks)`, and commits the result,
+    all against the same state. `change` returns False when there is nothing to do.
     Returns (task, whether it changed).
     """
     def write(store):
         tid = resolve(store.tasks, prefix, allow_deleted)
         t = store.tasks[tid]
-        if change(t, now()) is False:
+        if change(t, now(), store.tasks) is False:
             return t, False
         write_store(store, store.tasks, f"task: {verb} {tid} {detail or t.get('title', '')}")
         return t, True
@@ -850,6 +920,7 @@ def public(t):
         "body": t.get("body", ""),
         "body_hash": body_hash(t),
         "tags": t.get("tags", []),
+        "after": after(t),
         "created": t.get("created"),
         "updated": t.get("updated"),
         "deleted": is_deleted(t),
@@ -874,12 +945,20 @@ def outcome(word, t):
     return f"{green(word)} {cyan(t['id'])}  {t.get('title', '')}"
 
 
-def fmt_row(tid, t, width=0):
+def fmt_waiting(tid, waiting):
+    """What holds a task up, or "" when nothing does."""
+    if not waiting.get(tid):
+        return ""
+    loop = " (a loop)" if in_loop(tid, waiting) else ""
+    return f"waits for {', '.join(waiting[tid])}{loop}"
+
+
+def fmt_row(tid, t, width=0, waiting=""):
     status = t.get("status", "open")
     s = STATUSES.get(status, UNKNOWN_STATUS)
     tags = " ".join(f"#{x}" for x in t.get("tags", []))
     line = f"{cyan(tid)}  {s.paint(s.glyph)} {s.paint(status.ljust(5))}  {t.get('title','').ljust(width)}"
-    return line.rstrip() + (f"  {dim(tags)}" if tags else "")
+    return line.rstrip() + "".join(f"  {dim(x)}" for x in (tags, waiting) if x)
 
 
 def fmt_merged(tid, m, local, upstream):
@@ -902,12 +981,20 @@ def fmt_merged(tid, m, local, upstream):
     return lines
 
 
-def show_task(tid, t):
+def fmt_dependency(tid, tasks):
+    t = tasks.get(tid)
+    return f"{cyan(tid)}  " + dim("not in this store") if t is None else (
+        fmt_row(tid, t) + (red(" (deleted)") if is_deleted(t) else ""))
+
+
+def show_task(tid, t, tasks):
     mark = red(" (deleted)") if is_deleted(t) else ""
     print(f"{cyan(tid)}  {bold(t.get('title',''))}{mark}")
     print(f"  status   {t.get('status','open')}")
     if t.get("tags"):
         print(f"  tags     {' '.join('#' + x for x in t['tags'])}")
+    for i, other in enumerate(after(t)):
+        print(f"  {'' if i else 'after':<7}  {fmt_dependency(other, tasks)}")
     print(f"  created  {t.get('created','?')}")
     print(f"  updated  {t.get('updated','?')}")
     if t.get("body"):
@@ -953,11 +1040,16 @@ def cmd_init(a):
 
 def cmd_add(a):
     require_repo()
+    # looked up before the editor opens, so that a wrong id costs no typing
+    waits_for = []
+    if a.after:
+        tasks = load().tasks
+        waits_for = [resolve(tasks, x) for x in a.after]
 
     def save(body):
         def write(store):
             tid = new_id(store.blobs)
-            t = new_task(tid, a.title, body, a.tag or [], now())
+            t = new_task(tid, a.title, body, a.tag or [], now(), waits_for)
             write_store(store, {**store.tasks, tid: t}, f"task: add {tid} {a.title}")
             return t
 
@@ -974,17 +1066,20 @@ def cmd_add(a):
         save(a.body or "")
 
 
-def cmd_list(a):
-    require_repo()
-    tasks = load().tasks
-    if not tasks:
-        if a.json:
-            emit([])
-            return
-        print(dim('no tasks — create one with: git task add "..."'))
-        return
+def list_order(row):
+    _, t = row
+    return status_rank(t.get("status")), t.get("created", "")
+
+
+def select(a, tasks, waiting):
+    """The (id, task) rows that the filter options in `a` ask for, in order."""
+    if a.startable and (a.status or a.all or a.deleted):
+        die("--startable already means open tasks — "
+            "it does not combine with --status, --all or --deleted", 2)
     rows = [(k, t) for k, t in tasks.items() if is_deleted(t) == bool(a.deleted)]
-    if a.status:
+    if a.startable:
+        rows = [(k, t) for k, t in rows if t.get("status") == "open" and not waiting[k]]
+    elif a.status:
         rows = [(k, t) for k, t in rows if t.get("status") == a.status]
     elif not a.all and not a.deleted:
         rows = [
@@ -995,8 +1090,15 @@ def cmd_list(a):
         rows = [(k, t) for k, t in rows if has_tags(t, a.tag)]
     if a.grep:
         rows = [(k, t) for k, t in rows if mentions(t, a.grep)]
-    rows.sort(key=lambda kv: (status_rank(kv[1].get("status")), kv[1].get("created", "")))
-    rows = rows[: a.n]
+    rows.sort(key=list_order)
+    return rows[: a.n]
+
+
+def cmd_list(a):
+    require_repo()
+    store = load()
+    waiting = waits(store.tasks, store.unreadable)
+    rows = select(a, store.tasks, waiting)
     if a.json:
         shown = [public(t) for _, t in rows]
         if a.no_body:
@@ -1004,12 +1106,15 @@ def cmd_list(a):
                 del t["body"]
         emit(shown)
         return
+    if not store.tasks:
+        print(dim('no tasks — create one with: git task add "..."'))
+        return
     if not rows:
         print(dim("no matching tasks"))
         return
     width = max(len(t.get("title", "")) for _, t in rows)
     for tid, t in rows:
-        print(fmt_row(tid, t, width))
+        print(fmt_row(tid, t, width, fmt_waiting(tid, waiting)))
 
 
 def cmd_show(a):
@@ -1019,13 +1124,13 @@ def cmd_show(a):
     if a.json:
         emit(public(tasks[tid]))
         return
-    show_task(tid, tasks[tid])
+    show_task(tid, tasks[tid], tasks)
 
 
 def cmd_set_status(a):
     require_repo()
 
-    def change(t, now):
+    def change(t, now, _):
         if t.get("status") == a.status:
             return False
         edit(t, now, {"status": a.status})
@@ -1058,12 +1163,14 @@ def cmd_edit(a):
         *fields,
         *(["body"] if compose or partial else []),
         *(["tags"] if a.tag or a.untag else []),
+        *(["after"] if a.after or a.not_after else []),
     ]
     if not changed:
-        die("nothing to change — pass --title/--body/--body-file/--append/--replace/--tag/--untag")
+        die("nothing to change — pass --title/--body/--body-file/--append/--replace/"
+            "--tag/--untag/--after/--not-after")
 
     def save(tid, fields, composed_from=None):
-        def change(t, now):
+        def change(t, now, tasks):
             body = t.get("body", "")
             if composed_from is not None and body != composed_from:
                 die(f"the body of {t['id']} changed while you were editing it")
@@ -1078,7 +1185,15 @@ def cmd_edit(a):
                     new["body"] = body if append is None else append_text(body, append)
                 except CannotEdit as e:
                     die(f"cannot edit {t['id']}: {e}")
-            edit(t, now, new, a.tag or (), a.untag or ())
+            waits_for = [resolve(tasks, x) for x in a.after or ()]
+            for other in waits_for:
+                if leads_to(other, t["id"], lambda x: after(tasks[x]) if x in tasks else []):
+                    die(f"{t['id']} cannot wait for {other}: that would make it "
+                        f"wait for itself")
+            # looked up among its own dependencies: one may be deleted or purged
+            own = dict.fromkeys(after(t))
+            dropped = [resolve(own, x, allow_deleted=True) for x in a.not_after or ()]
+            edit(t, now, new, a.tag or (), a.untag or (), waits_for, dropped)
 
         t, _ = change_task(tid, "edit", change, detail=f"({', '.join(changed)})")
         report(a, t, outcome("updated", t))
@@ -1097,7 +1212,7 @@ def cmd_edit(a):
 
 def cmd_rm(a):
     require_repo()
-    t, _ = change_task(a.id, "remove", delete)
+    t, _ = change_task(a.id, "remove", lambda t, now, _: delete(t, now))
     report(
         a, t,
         outcome("removed", t),
@@ -1108,7 +1223,7 @@ def cmd_rm(a):
 def cmd_restore(a):
     require_repo()
 
-    def change(t, now):
+    def change(t, now, _):
         if not is_deleted(t):
             return False
         restore(t, now)
@@ -1340,6 +1455,26 @@ def main():
         )
         return parser
 
+    def filterable(parser):
+        """The options that `select` reads."""
+        parser.add_argument("-a", "--all", action="store_true", help="include done")
+        parser.add_argument("-s", "--status", choices=STATUSES)
+        parser.add_argument(
+            "--startable", action="store_true",
+            help="only open tasks that wait for nothing unfinished",
+        )
+        parser.add_argument(
+            "-t", "--tag", action="append",
+            help="only tasks with this tag; repeat to require several",
+        )
+        parser.add_argument(
+            "--grep", metavar="TEXT",
+            help="only tasks whose title or body contains TEXT, in any case",
+        )
+        parser.add_argument("-n", type=parse_count, metavar="COUNT", help="at most COUNT tasks")
+        parser.set_defaults(deleted=False)
+        return parser
+
     s = sub.add_parser("init", help="configure this repo to sync tasks")
     s.add_argument("--remote")
     s.set_defaults(fn=cmd_init)
@@ -1353,20 +1488,14 @@ def main():
     )
     s.add_argument("-t", "--tag", action="append")
     s.add_argument(
+        "--after", action="append", metavar="ID", help="it waits for this task; repeatable"
+    )
+    s.add_argument(
         "--no-edit", action="store_true", help="skip the editor, leave body empty"
     )
     s.set_defaults(fn=cmd_add)
 
-    s = jsonable(sub.add_parser("list", help="list tasks (unfinished by default)"))
-    s.add_argument("-a", "--all", action="store_true", help="include done")
-    s.add_argument("-s", "--status", choices=STATUSES)
-    s.add_argument(
-        "-t", "--tag", action="append", help="only tasks with this tag; repeat to require several"
-    )
-    s.add_argument(
-        "--grep", metavar="TEXT", help="only tasks whose title or body contains TEXT, in any case"
-    )
-    s.add_argument("-n", type=parse_count, metavar="COUNT", help="show at most COUNT tasks")
+    s = filterable(jsonable(sub.add_parser("list", help="list tasks (unfinished by default)")))
     s.add_argument("--no-body", action="store_true", help="leave the bodies out of --json")
     s.add_argument("--deleted", action="store_true", help="show tombstoned tasks")
     s.set_defaults(fn=cmd_list)
@@ -1408,6 +1537,12 @@ def main():
     )
     s.add_argument("-t", "--tag", action="append")
     s.add_argument("-u", "--untag", action="append")
+    s.add_argument(
+        "--after", action="append", metavar="ID", help="make it wait for this task; repeatable"
+    )
+    s.add_argument(
+        "--not-after", action="append", metavar="ID", help="stop waiting for this task; repeatable"
+    )
     s.set_defaults(fn=cmd_edit)
 
     s = jsonable(sub.add_parser("rm", help="remove a task (tombstoned, restorable)"))

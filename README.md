@@ -38,11 +38,13 @@ git task add "title" --no-edit    # or skip the body entirely
 git task list                     # open + doing; -a all, --deleted tombstones
 git task list --grep text         # title or body contains it; add -a for done
 git task list -t a -t b -n 10     # both tags, at most ten
+git task list --startable         # open, and waiting for nothing unfinished
 git task show <id>                # ids may be abbreviated, like git
 git task start|done|reopen <id>
 git task edit <id> --title … --body … -t tag -u tag
 git task edit <id> --append "- log line"         # add to the end of the body
 git task edit <id> --replace "[ ] x" "[x] x"     # change one place in it
+git task edit <id> --after <id2>  # it waits for id2; --not-after to stop
 git task rm <id>                  # tombstoned, not erased
 git task restore <id>
 git task undo <id>                # undo its last change; repeat to go further back
@@ -95,6 +97,17 @@ read it. To refuse in that case, pass the `body_hash` you read from `--json`:
 This protects writes in one clone. Between clones a body is still one field:
 see [Limitations](#limitations).
 
+### Dependencies
+
+`--after <id>`, on `add` or `edit`, makes a task wait for another one. `list`
+shows what each task waits for, and `list --startable` keeps the open tasks that
+wait for nothing unfinished. Nothing is enforced: `start` works on a waiting
+task too. A done, removed or purged task holds nothing up.
+
+An edit that would make a task wait for itself is refused. Two clones can still
+each add half of such a loop; after the sync `list` marks it `(a loop)`, and
+`edit --not-after` on either task breaks it.
+
 ### Scripting
 
 Add `--json` to `list`, `show`, `add`, `edit`, `start`, `done`, `reopen`, `rm`,
@@ -104,7 +117,7 @@ Add `--json` to `list`, `show`, `add`, `edit`, `start`, `done`, `reopen`, `rm`,
 $ git task add "fix the parser" -t bug --json
 {
   "id": "5768fa", "title": "fix the parser", "status": "open",
-  "body": "", "body_hash": "e3b0c44298fc", "tags": ["bug"], "deleted": false,
+  "body": "", "body_hash": "e3b0c44298fc", "tags": ["bug"], "after": [], "deleted": false,
   "created": "2026-…", "updated": "2026-…"
 }
 ```
@@ -203,6 +216,9 @@ What the properties buy you:
 Ties on identical timestamps are broken on the value itself, keeping the result
 deterministic when two clocks emit byte-identical stamps.
 
+Dependencies merge the way tags do. A task that has any is written as schema 3,
+the rest stay on schema 2.
+
 Schema 1 tasks upgrade automatically on read: every field inherits the old
 record-level `updated` stamp.
 
@@ -230,6 +246,9 @@ Known, and real:
 - **Merges trust local clocks.** When two machines edit the same field, a skewed
   clock can pick the wrong one. A change always outranks what the task already
   carries, so a stamp from the future cannot block later edits.
+- **Dependencies need git-task 0.7 on every machine.** An older version leaves a
+  task that has them untouched but cannot show it, and its `sync` stops when it
+  would have to merge one.
 - **`git task gc` can resurrect tasks.** Purging a tombstone that another clone
   has not seen yet means that clone reintroduces the task on its next sync.
   Default is 90 days for that reason.

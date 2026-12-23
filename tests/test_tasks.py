@@ -32,7 +32,10 @@ def random_task(rng):
         gt.set_field(t, f, rng.choice("ab"), at(rng.randint(1, 3)))
     for tag in "pq":
         if rng.random() < 0.6:
-            gt.set_tag(t, tag, rng.random() < 0.5, at(rng.randint(1, 3)))
+            gt.set_member(t, "tags", tag, rng.random() < 0.5, at(rng.randint(1, 3)))
+    for other in "xy":
+        if rng.random() < 0.4:
+            gt.set_member(t, "after", other, rng.random() < 0.5, at(rng.randint(1, 3)))
     t["_meta"]["deleted"] = rng.choice([None, at(1), at(2), at(3)])
     t["created"] = at(rng.randint(1, 3))
     return gt.refresh(t)
@@ -113,7 +116,7 @@ class TaskTest(unittest.TestCase):
         self.assertRaises(argparse.ArgumentTypeError, gt.parse_title, "a\nb")
         old = gt.parse_task(json.dumps({"title": "x", "tags": ["t"], "updated": at(1)}).encode())
         self.assertEqual((old["_meta"]["v"], gt.field_ts(old, "title")), (2, at(1)))
-        for bad in (b"{", b"\xff", b"[]", b'{"_meta": {"v": 3}}'):
+        for bad in (b"{", b"\xff", b"[]", b'{"_meta": {"v": 4}}'):
             self.assertRaises(gt.Unreadable, gt.parse_task, bad)
 
     def test_partial_body_edits(self):
@@ -131,6 +134,42 @@ class TaskTest(unittest.TestCase):
         self.assertEqual(gt.strip_footer("# a\nb\n" + cut), "# a\nb")
         self.assertEqual(gt.strip_footer(f"x\n{gt.SCISSORS}\ny" + cut), f"x\n{gt.SCISSORS}\ny")
         self.assertEqual(gt.strip_footer(cut), "")
+
+
+class DependencyTest(unittest.TestCase):
+    def tasks(self, **waits_for):
+        return {
+            tid: gt.new_task(tid, tid, "", [], at(1), after)
+            for tid, after in waits_for.items()
+        }
+
+    def test_only_unfinished_tasks_hold_others_up(self):
+        ts = self.tasks(a=[], b=[], c=[], d=["a", "b", "c", "purged", "odd"])
+        gt.edit(ts["a"], at(2), {"status": "done"})
+        gt.delete(ts["b"], at(2))
+        self.assertEqual(gt.waits(ts, {"odd": "why"}), {"c": [], "d": ["c", "odd"]})
+
+    def test_a_loop_is_found_and_what_merely_waits_for_it_is_not_in_it(self):
+        waiting = gt.waits(self.tasks(a=["b"], b=["a"], c=["a"], d=[]))
+        self.assertEqual([gt.in_loop(x, waiting) for x in "abcd"], [True, True, False, False])
+
+    def test_only_a_task_with_dependencies_needs_the_new_schema(self):
+        t = self.tasks(a=[])["a"]
+        self.assertEqual(t["_meta"]["v"], 2)
+        self.assertNotIn("after", gt.dump_task(t))
+        gt.edit(t, at(2), after=["b"])
+        self.assertEqual((t["after"], t["_meta"]["v"]), (["b"], 3))
+        # the tombstone has to survive merges, so it stays on the new schema
+        gt.edit(t, at(3), not_after=["b"])
+        self.assertEqual((t["after"], t["_meta"]["v"]), ([], 3))
+
+    def test_dependencies_added_on_both_sides_survive(self):
+        one, two = task(), task()
+        gt.edit(one, at(2), after=["x"])
+        gt.edit(two, at(3), after=["y"])
+        m = gt.merge_task(one, two, task())
+        self.assertEqual((m.task["after"], m.took), (["x", "y"], ("dependency y",)))
+        self.assertEqual((m.lost_local, m.lost_remote), ((), ()))
 
 
 if __name__ == "__main__":
