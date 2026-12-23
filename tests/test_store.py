@@ -314,6 +314,9 @@ class CommandTest(RepoTest):
         self.assertEqual(ids("--grep", "parser"), [a, b])
         self.assertEqual(ids("--grep", "parser", "-a"), [a, b, c])
         self.assertEqual(ids("-t", "bug", "-t", "core"), [a])
+        self.assertEqual(ids("--not-tag", "core", "-a"), [b, c])
+        self.assertEqual(ids("--not-tag", "core", "--not-tag", "docs", "-a"), [b])
+        self.assertEqual(ids("-t", "bug", "--not-tag", "core"), [b])
         self.assertEqual(ids("--grep", "parser", "-n", "1"), [a])
         self.assertEqual(ids("--grep", "p.rser"), [])
         self.assertEqual(self.task("list", "-n", "0").returncode, 2)
@@ -446,6 +449,7 @@ class CompletionTest(RepoTest):
             (("edit", "--replace", "a", ""), []),
             (("list", "-t", ""), ["area:cli"]),
             (("export", todo, ""), [todo, done]),
+            (("list", "--not-tag", ""), ["area:cli"]),
             (("list", "--st"), ["--status", "--startable"]),
             (("list", "-s", "do"), ["doing", "done"]),
             (("completion", ""), ["bash"]),

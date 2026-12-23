@@ -1116,6 +1116,8 @@ def select(a, tasks, waiting):
         ]
     if a.tag:
         rows = [(k, t) for k, t in rows if has_tags(t, a.tag)]
+    if a.not_tag:
+        rows = [(k, t) for k, t in rows if not set(a.not_tag) & set(t["tags"])]
     if a.grep:
         rows = [(k, t) for k, t in rows if mentions(t, a.grep)]
     rows.sort(key=list_order)
@@ -1150,7 +1152,7 @@ def cmd_export(a):
     store = load()
     waiting = waits(store.tasks, store.unreadable)
     if a.id:
-        if any((a.all, a.status, a.startable, a.tag, a.grep, a.n)):
+        if any((a.all, a.status, a.startable, a.tag, a.not_tag, a.grep, a.n)):
             die("pass either task ids or filters, not both", 2)
         ids = {resolve(store.tasks, x) for x in a.id}
         rows = sorted(((tid, store.tasks[tid]) for tid in ids), key=list_order)
@@ -1547,7 +1549,7 @@ def argument_values(command, action):
         return [(x, "") for x in action.choices]
     if action.dest in ("id", "after", "not_after"):
         return completable(command, read_store().tasks)
-    if action.dest in ("tag", "untag"):
+    if action.dest in ("tag", "untag", "not_tag"):
         used = {x for t in read_store().tasks.values() if not is_deleted(t) for x in t["tags"]}
         return [(x, "") for x in sorted(used)]
     if action.dest == "remote":
@@ -1636,6 +1638,10 @@ def build_parser():
         parser.add_argument(
             "-t", "--tag", action="append",
             help="only tasks with this tag; repeat to require several",
+        )
+        parser.add_argument(
+            "--not-tag", action="append", metavar="TAG",
+            help="only tasks without this tag; repeat to exclude several",
         )
         parser.add_argument(
             "--grep", metavar="TEXT",

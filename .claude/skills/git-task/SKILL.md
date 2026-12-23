@@ -31,6 +31,7 @@ git task list                 # open + doing (default view)
 git task list -a              # include done
 git task list -s doing        # filter by status: open | doing | done
 git task list -t bug          # filter by tag; -t a -t b requires both
+git task list --not-tag bug   # without this tag; repeat to exclude several
 git task list --grep text     # title or body contains text (any case); -a for done
 git task list -n 10           # at most ten
 git task list --startable     # open, and waiting for nothing unfinished

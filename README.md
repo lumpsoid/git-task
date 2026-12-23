@@ -38,6 +38,7 @@ git task add "title" --no-edit    # or skip the body entirely
 git task list                     # open + doing; -a all, --deleted tombstones
 git task list --grep text         # title or body contains it; add -a for done
 git task list -t a -t b -n 10     # both tags, at most ten
+git task list --not-tag a         # without this tag; repeat to exclude several
 git task list --startable         # open, and waiting for nothing unfinished
 git task show <id>                # ids may be abbreviated, like git
 git task start|done|reopen <id>
