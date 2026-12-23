@@ -41,6 +41,9 @@ git task start <id>           # -> doing
 git task done <id>            # -> done
 git task reopen <id>          # -> open
 git task edit <id> --title T --body B -t addtag -u removetag
+git task edit <id> --append "- log line"       # add to the end of the body
+git task edit <id> --replace "OLD" "NEW"       # change one place in the body
+git task edit <id> -F body.md --if-body HASH   # rewrite it, unless it changed
 git task rm <id>              # tombstone (recoverable)
 git task restore <id>
 git task undo <id>            # undo its last change; repeat to go further back
@@ -69,7 +72,7 @@ Every one returns the same object shape:
 ```json
 {
   "id": "81aaef", "title": "umv-356", "status": "done",
-  "body": "", "tags": [], "deleted": false,
+  "body": "", "body_hash": "e3b0c44298fc", "tags": [], "deleted": false,
   "created": "2026-...", "updated": "2026-..."
 }
 ```
@@ -94,6 +97,25 @@ Column-aligned, and **all color is dropped when piped**, so it is parseable:
 
 `$1` = id, `$3` = status. The glyph in `$2` is plain UTF-8 (`○` open, `◐` doing,
 `●` done), not an escape code.
+
+### Changing a body: change only the part you mean
+
+**Use `--append` and `--replace`, not a rewrite.** They apply to the body as it is
+at that moment, so another agent's edit to the same task survives, and you do
+not have to resend the text.
+
+```sh
+git task edit <id> --replace "- [ ] tests pass" "- [x] tests pass" \
+                   --append "- 2026-01-31: done in 1f2e3d4"
+```
+
+`--replace` is repeatable. OLD must occur exactly once; otherwise nothing is
+written and the error says whether it was missing or ambiguous. Use
+`--append-file PATH` for long text.
+
+To rewrite the whole body, pass the `body_hash` you read as `--if-body`. If the
+edit is refused, read the task again and redo it on the new text. Without
+`--if-body`, a rewrite silently replaces whatever was written since you read it.
 
 ### Never write task blobs yourself
 

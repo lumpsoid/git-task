@@ -39,6 +39,8 @@ git task list                     # open + doing; -a all, --deleted tombstones
 git task show <id>                # ids may be abbreviated, like git
 git task start|done|reopen <id>
 git task edit <id> --title … --body … -t tag -u tag
+git task edit <id> --append "- log line"         # add to the end of the body
+git task edit <id> --replace "[ ] x" "[x] x"     # change one place in it
 git task rm <id>                  # tombstoned, not erased
 git task restore <id>
 git task undo <id>                # undo its last change; repeat to go further back
@@ -76,6 +78,20 @@ stdin) rather than `-b "$(cat file)"`. It needs no shell substitution, so an
 agent whose permissions allow `git task *` can run it without approval.
 Trailing newlines are dropped, as `$(cat file)` would.
 
+### Changing part of a body
+
+`edit --append TEXT` (or `--append-file PATH`) and `edit --replace OLD NEW` work
+on the body as it is at the moment of the write, so two processes changing
+different parts of one body both keep their work. `--replace` is repeatable,
+combines with `--append`, and refuses to write unless OLD occurs exactly once.
+
+`--body` and `-F` replace the whole body, including anything written since you
+read it. To refuse in that case, pass the `body_hash` you read from `--json`:
+`git task edit <id> -F new.md --if-body <hash>`.
+
+This protects writes in one clone. Between clones a body is still one field:
+see [Limitations](#limitations).
+
 ### Scripting
 
 Add `--json` to `list`, `show`, `add`, `edit`, `start`, `done`, `reopen`, `rm`,
@@ -85,7 +101,7 @@ Add `--json` to `list`, `show`, `add`, `edit`, `start`, `done`, `reopen`, `rm`,
 $ git task add "fix the parser" -t bug --json
 {
   "id": "5768fa", "title": "fix the parser", "status": "open",
-  "body": "", "tags": ["bug"], "deleted": false,
+  "body": "", "body_hash": "e3b0c44298fc", "tags": ["bug"], "deleted": false,
   "created": "2026-…", "updated": "2026-…"
 }
 ```

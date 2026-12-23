@@ -78,6 +78,17 @@ class ConcurrentWriteTest(RepoTest):
         t = self.shown(tid)
         self.assertEqual((t["title"], t["status"], len(t["tags"])), ("new", "doing", 5))
 
+    def test_parallel_partial_body_edits_all_land(self):
+        tid = json.loads(self.ok("add", "t", "-b", "- [ ] a\n- [ ] b", "--json"))["id"]
+        self.run_together(
+            ("edit", tid, "--replace", "- [ ] a", "- [x] a"),
+            ("edit", tid, "--replace", "- [ ] b", "- [x] b"),
+            *(("edit", tid, "--append", f"- log {i}") for i in range(4)),
+        )
+        lines = self.shown(tid)["body"].splitlines()
+        self.assertEqual(lines[:2], ["- [x] a", "- [x] b"])
+        self.assertEqual(sorted(lines[2:]), [f"- log {i}" for i in range(4)])
+
     def test_a_ref_that_stays_locked_is_reported_and_nothing_is_written(self):
         tid = self.add("t")
         (self.repo / ".git/refs/tasks/index.lock").touch()
@@ -130,6 +141,41 @@ class BodyFileTest(RepoTest):
         (self.repo / "b").write_text("x")
         p = self.task("add", "t", "-b", "y", "-F", "b")
         self.assertNotEqual(p.returncode, 0)
+
+
+class PartialBodyTest(RepoTest):
+    def setUp(self):
+        super().setUp()
+        self.tid = json.loads(self.ok("add", "t", "-b", "one\ntwo", "--json"))["id"]
+
+    def refused(self, *args):
+        head = self.git("rev-parse", "refs/tasks/index")
+        p = self.task("edit", self.tid, *args)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.git("rev-parse", "refs/tasks/index"), head)
+        return p.stderr
+
+    def test_replace_and_append_in_one_change(self):
+        (self.repo / "log").write_text("four\n")
+        self.ok("edit", self.tid, "--replace", "one", "1", "--replace", "two", "2", "--append", "3")
+        self.ok("edit", self.tid, "--append-file", "log")
+        self.assertEqual(self.shown(self.tid)["body"], "1\n2\n3\nfour")
+        self.ok("undo", self.tid)
+        self.ok("undo", self.tid)
+        self.assertEqual(self.shown(self.tid)["body"], "one\ntwo")
+
+    def test_an_edit_that_does_not_apply_writes_nothing(self):
+        self.assertIn("not found", self.refused("--title", "x", "--replace", "zzz", "y"))
+        self.assertIn("more than once", self.refused("--replace", "o", "0"))
+        self.refused("--append", "x", "--body", "y")
+        self.refused("--replace", "one", "x", "-F", "nope")
+
+    def test_if_body_refuses_a_rewrite_of_a_body_that_changed(self):
+        seen = self.shown(self.tid)["body_hash"]
+        self.ok("start", self.tid)  # other changes to the task do not matter
+        self.ok("edit", self.tid, "--body", "A", "--if-body", seen)
+        self.assertIn("read it again", self.refused("--body", "B", "--if-body", seen))
+        self.assertEqual(self.shown(self.tid)["body"], "A")
 
 
 class UnreadableTest(RepoTest):

@@ -18,6 +18,7 @@ convergence does not depend on sync order or on a common merge base.
 
 import argparse
 import copy
+import hashlib
 import json
 import os
 import random
@@ -386,6 +387,35 @@ def edit(t, now, fields=None, tag=(), untag=()):
     for name in untag:
         set_tag(t, name, True, ts)
     refresh(t)
+
+
+class CannotEdit(Exception):
+    """A body edit that does not apply to the body as it is now."""
+
+
+def replace_once(body, old, new):
+    """Replace the only occurrence of `old`. Guessing between several, or
+    skipping a missing one, would change something the caller did not mean."""
+    if not old:
+        raise CannotEdit("the text to replace is empty")
+    first = body.find(old)
+    if first < 0:
+        raise CannotEdit(f"text to replace not found in the body: {old!r}")
+    if body.rfind(old) != first:
+        raise CannotEdit(f"text to replace occurs more than once, include more of it: {old!r}")
+    return body[:first] + new + body[first + len(old):]
+
+
+def append_text(body, text):
+    """Add `text` as new lines at the end."""
+    if not text:
+        raise CannotEdit("the text to append is empty")
+    return body + ("\n" if body and not body.endswith("\n") else "") + text
+
+
+def body_hash(t):
+    """Names one exact body, so that an edit can require it."""
+    return hashlib.sha256((t.get("body") or "").encode()).hexdigest()[:12]
 
 
 def delete(t, now):
@@ -789,6 +819,7 @@ def public(t):
         "title": t.get("title", ""),
         "status": t.get("status", "open"),
         "body": t.get("body", ""),
+        "body_hash": body_hash(t),
         "tags": t.get("tags", []),
         "created": t.get("created"),
         "updated": t.get("updated"),
@@ -982,15 +1013,36 @@ def cmd_edit(a):
         fields["body"] = read_body_file(a.body_file)
     elif a.body is not None and not compose:
         fields["body"] = a.body
-    changed = [*fields, *(["body"] if compose else []), *(["tags"] if a.tag or a.untag else [])]
+    append = read_body_file(a.append_file) if a.append_file is not None else a.append
+    partial = bool(a.replace) or append is not None
+    if partial and (a.body_file is not None or a.body is not None):
+        die("--append and --replace change part of the body; --body and --body-file "
+            "replace all of it — pass one or the other", 2)
+    changed = [
+        *fields,
+        *(["body"] if compose or partial else []),
+        *(["tags"] if a.tag or a.untag else []),
+    ]
     if not changed:
-        die("nothing to change — pass --title/--body/--body-file/--tag/--untag")
+        die("nothing to change — pass --title/--body/--body-file/--append/--replace/--tag/--untag")
 
     def save(tid, fields, composed_from=None):
         def change(t, now):
-            if composed_from is not None and t.get("body", "") != composed_from:
-                die(f"the body of {tid} changed while you were editing it")
-            edit(t, now, fields, a.tag or (), a.untag or ())
+            body = t.get("body", "")
+            if composed_from is not None and body != composed_from:
+                die(f"the body of {t['id']} changed while you were editing it")
+            if a.if_body is not None and a.if_body != body_hash(t):
+                die(f"the body of {t['id']} is not {a.if_body} any more — nothing was "
+                    f"written; read it again and redo the edit")
+            new = dict(fields)
+            if partial:
+                try:
+                    for old, text in a.replace or ():
+                        body = replace_once(body, old, text)
+                    new["body"] = body if append is None else append_text(body, append)
+                except CannotEdit as e:
+                    die(f"cannot edit {t['id']}: {e}")
+            edit(t, now, new, a.tag or (), a.untag or ())
 
         t, _ = change_task(tid, "edit", change, detail=f"({', '.join(changed)})")
         report(a, t, outcome("updated", t))
@@ -1245,6 +1297,19 @@ def main():
     )
     g.add_argument(
         "-F", "--body-file", metavar="PATH", help="read the new body from PATH ('-' = stdin)"
+    )
+    s.add_argument(
+        "--replace", nargs=2, action="append", metavar=("OLD", "NEW"),
+        help="replace OLD, which must occur exactly once in the body; repeatable",
+    )
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--append", metavar="TEXT", help="add TEXT as new lines at the end of the body")
+    g.add_argument(
+        "--append-file", metavar="PATH", help="append the contents of PATH ('-' = stdin)"
+    )
+    s.add_argument(
+        "--if-body", metavar="HASH",
+        help="refuse unless the body still has this body_hash (from --json)",
     )
     s.add_argument("-t", "--tag", action="append")
     s.add_argument("-u", "--untag", action="append")

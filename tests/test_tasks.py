@@ -116,6 +116,16 @@ class TaskTest(unittest.TestCase):
         for bad in (b"{", b"\xff", b"[]", b'{"_meta": {"v": 3}}'):
             self.assertRaises(gt.Unreadable, gt.parse_task, bad)
 
+    def test_partial_body_edits(self):
+        self.assertEqual(gt.replace_once("- [ ] a\n- [ ] b", "- [ ] b", "- [x] b"), "- [ ] a\n- [x] b")
+        self.assertEqual(gt.replace_once("abc", "b", ""), "ac")
+        for body, old in (("abc", "z"), ("aa", "a"), ("aaa", "aa"), ("abc", ""), ("", "a")):
+            self.assertRaises(gt.CannotEdit, gt.replace_once, body, old, "x")
+        self.assertEqual(gt.append_text("", "x"), "x")
+        self.assertEqual(gt.append_text("a", "x"), "a\nx")
+        self.assertEqual(gt.append_text("a\n", "x"), "a\nx")
+        self.assertRaises(gt.CannotEdit, gt.append_text, "a", "")
+
     def test_body_footer(self):
         cut = f"\n{gt.SCISSORS}\n# help\n"
         self.assertEqual(gt.strip_footer("# a\nb\n" + cut), "# a\nb")
