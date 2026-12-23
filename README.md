@@ -50,6 +50,8 @@ git task restore <id>
 git task undo <id>                # undo its last change; repeat to go further back
 git task log [<id>]               # what changed, when; of one task or all
 git task gc --older-than 90       # purge old tombstones
+git task export > TASKS.md        # as markdown; takes the filters of list
+git task export <id> <id2>        # only these tasks
 git task status                   # what is not synced yet; no network
 git task sync                     # fetch, merge, push
 ```
@@ -107,6 +109,14 @@ task too. A done, removed or purged task holds nothing up.
 An edit that would make a task wait for itself is refused. Two clones can still
 each add half of such a loop; after the sync `list` marks it `(a loop)`, and
 `edit --not-after` on either task breaks it.
+
+### Export
+
+`git task export` prints the tasks as one markdown document, for people without
+the tool. It takes the filters of `list` (`-a` to include done tasks), or the ids
+of the tasks to print, done or not. `--no-body` leaves only the titles. It writes to stdout and touches no branch:
+where the file goes is up to you. Bodies are quoted, so that their headings and
+code fences stay inside their task.
 
 ### Scripting
 
@@ -271,6 +281,6 @@ Built solo-first, where the model genuinely fits: one person, several machines,
 tasks that belong to a repo rather than to a tracker. The v2 merge model makes
 small-team use viable too.
 
-What is still missing for teams is visibility — a bridge that renders tasks to
-markdown on a branch or mirrors them to Issues, so people without the tool can
-see them. The storage layer was never the hard part.
+What is still missing for teams is visibility: `git task export` renders the
+tasks to markdown, but nothing publishes them to a branch or mirrors them to
+Issues for people without the tool. The storage layer was never the hard part.

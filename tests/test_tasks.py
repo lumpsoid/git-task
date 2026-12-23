@@ -172,5 +172,16 @@ class DependencyTest(unittest.TestCase):
         self.assertEqual((m.lost_local, m.lost_remote), ((), ()))
 
 
+class MarkdownTest(unittest.TestCase):
+    def test_a_body_cannot_break_the_document(self):
+        t = gt.new_task("abc123", "use <id> in a_b", "## Why\n\n```\nopen", ["bug"], at(1))
+        self.assertEqual(
+            gt.markdown([("abc123", t)], {"abc123": ["fff000"]}),
+            "# Tasks\n\n## Open\n\n### use \\<id> in a\\_b\n\n"
+            "`abc123` · #bug · waits for fff000\n\n"
+            "> ## Why\n>\n> ```\n> open",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -396,6 +396,27 @@ class DependencyTest(RepoTest):
         self.assertEqual(self.task("add", "t", "--after", "zzz").returncode, 1)
         self.assertEqual(self.stored_ids(), {self.a, self.b})
 
+    def test_export_takes_the_filters_of_list(self):
+        self.ok("edit", self.a, "--body", "text")
+        out = self.ok("export")
+        self.assertIn(f"### first\n\n`{self.a}`\n\n> text\n", out)
+        self.assertIn(f"### second\n\n`{self.b}` · waits for {self.a}\n", out)
+        self.assertNotIn("> text", self.ok("export", "--no-body"))
+        self.assertNotIn("second", self.ok("export", "--startable"))
+        self.assertIn("No tasks.", self.ok("export", "-s", "done"))
+
+    def test_export_of_named_tasks(self):
+        self.ok("done", self.a)
+        out = self.ok("export", self.a[:5])
+        self.assertIn("## Done\n\n### first", out)
+        self.assertNotIn("second", out)
+        # in the order of list, each once
+        both = self.ok("export", self.a, self.b, self.a)
+        self.assertEqual([ln for ln in both.splitlines() if ln.startswith("### ")],
+                         ["### second", "### first"])
+        self.assertEqual(self.task("export", self.a, "-t", "x").returncode, 2)
+        self.assertEqual(self.task("export", "zzz").returncode, 1)
+
 
 class SyncTest(RepoTest):
     def setUp(self):

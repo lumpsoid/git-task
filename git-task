@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -981,6 +982,33 @@ def fmt_merged(tid, m, local, upstream):
     return lines
 
 
+def md_text(text):
+    """Text that markdown shows as it is."""
+    return re.sub(r"([\\`*_\[\]<&])", r"\\\1", text)
+
+
+def markdown(rows, waiting, bodies=True):
+    """The tasks as one markdown document, grouped by status."""
+    out = ["# Tasks"]
+    if not rows:
+        out.append("No tasks.")
+    shown = None
+    for tid, t in rows:
+        status = t.get("status", "open")
+        if status != shown:
+            out.append(f"## {md_text(status.capitalize())}")
+            shown = status
+        out.append(f"### {md_text(t.get('title', ''))}")
+        tags = " ".join(f"#{md_text(x)}" for x in t.get("tags", []))
+        facts = (f"`{tid}`", tags, fmt_waiting(tid, waiting))
+        out.append(" · ".join(x for x in facts if x))
+        if bodies and t.get("body"):
+            # quoted, so that headings and open code fences in a body cannot
+            # break the document around it
+            out.append("\n".join(f"> {ln}".rstrip() for ln in t["body"].splitlines()))
+    return "\n\n".join(out)
+
+
 def fmt_dependency(tid, tasks):
     t = tasks.get(tid)
     return f"{cyan(tid)}  " + dim("not in this store") if t is None else (
@@ -1115,6 +1143,20 @@ def cmd_list(a):
     width = max(len(t.get("title", "")) for _, t in rows)
     for tid, t in rows:
         print(fmt_row(tid, t, width, fmt_waiting(tid, waiting)))
+
+
+def cmd_export(a):
+    require_repo()
+    store = load()
+    waiting = waits(store.tasks, store.unreadable)
+    if a.id:
+        if any((a.all, a.status, a.startable, a.tag, a.grep, a.n)):
+            die("pass either task ids or filters, not both", 2)
+        ids = {resolve(store.tasks, x) for x in a.id}
+        rows = sorted(((tid, store.tasks[tid]) for tid in ids), key=list_order)
+    else:
+        rows = select(a, store.tasks, waiting)
+    print(markdown(rows, waiting, bodies=not a.no_body))
 
 
 def cmd_show(a):
@@ -1499,6 +1541,11 @@ def main():
     s.add_argument("--no-body", action="store_true", help="leave the bodies out of --json")
     s.add_argument("--deleted", action="store_true", help="show tombstoned tasks")
     s.set_defaults(fn=cmd_list)
+
+    s = filterable(sub.add_parser("export", help="print tasks as markdown (unfinished by default)"))
+    s.add_argument("id", nargs="*", help="only these tasks, whatever their status")
+    s.add_argument("--no-body", action="store_true", help="leave the bodies out")
+    s.set_defaults(fn=cmd_export)
 
     s = jsonable(sub.add_parser("show", help="show one task"))
     s.add_argument("id")
